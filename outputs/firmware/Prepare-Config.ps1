@@ -22,7 +22,6 @@ if ($SyntheticHttp -and $EnableMicrophone) {
 if ($BenchUsbPower -and ($SyntheticHttp -or $EnableMicrophone -or $DockActiveHigh -or $DeviceId -cnotmatch '^xiao-[0-9a-f]{12}$')) {
     throw 'USB bench requires TLS/HMAC, synthetic capture, active-low D0, and a MAC-derived device ID.'
 }
-if ($BenchUsbPower) { $Phase1b = $true }
 $ip = $null
 if (-not [Net.IPAddress]::TryParse($ServerIp, [ref]$ip) -or
     $ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
@@ -78,11 +77,11 @@ $micLiteral = $EnableMicrophone.IsPresent.ToString().ToLowerInvariant()
 $pinOnlyLiteral = $TlsPinOnly.IsPresent.ToString().ToLowerInvariant()
 $dockActiveLowLiteral = (-not $DockActiveHigh.IsPresent).ToString().ToLowerInvariant()
 $variant = if ($SyntheticHttp) { 'bench-http' } elseif ($EnableMicrophone) { 'microphone-tls' } else { 'bench-tls' }
-if ($Phase1b) { $variant = 'phase1b-' + $variant }
+$variant = 'phase1b-' + $variant
 if ($BenchUsbPower) { $variant = "usb-bench-$DeviceId" }
 $sketch = Join-Path $private "$variant/Wearable"
 New-Item -Path $sketch -ItemType Directory -Force | Out-Null
-$source = if ($Phase1b) { 'Phase1b/Wearable' } else { 'Wearable' }
+$source = 'Phase1b/Wearable'
 foreach ($name in @('Wearable.ino', 'Upload.h', 'Upload.cpp', 'Config.example.h')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "$source/$name") -Destination $sketch
 }

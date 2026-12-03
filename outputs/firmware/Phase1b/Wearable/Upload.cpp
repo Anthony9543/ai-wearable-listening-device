@@ -23,6 +23,7 @@ constexpr bool traceBench = true;
 constexpr bool traceBench = false;
 #endif
 char uploadError[65] = "";
+const char *terminalError = nullptr;
 
 String asHex(const uint8_t *source, size_t size) {
   constexpr char digits[] = "0123456789abcdef";
@@ -99,6 +100,7 @@ bool pinMatches(PinnedClient &client) {
 }
 bool writeAll(Client &client, const uint8_t *source, size_t size, size_t *pcmSent = nullptr) {
   while (size && dockPresent()) {
+    feedLoopWatchdog();
     const size_t sent = client.write(source, size);
     if (!sent || sent > size) return false;
     if (pcmSent) *pcmSent += sent;
@@ -171,9 +173,19 @@ bool readJsonResponse(Client &client, JsonDocument &document, int &status) {
 bool receiptMatches(Client &client, JsonDocument &meta, size_t pcmBytes) {
   JsonDocument ack;
   int status = 0;
-  if (!readJsonResponse(client, ack, status) || (status != 200 && status != 410)) {
+  const bool parsed = readJsonResponse(client, ack, status);
+  if (!parsed || (status != 200 && status != 410)) {
     const char *code = ack["error"]["code"] | "UPLOAD_RECEIPT_MISSING";
     snprintf(uploadError, sizeof uploadError, "%s", code);
+    // Only immutable segment errors are actionable, and only from the pinned endpoint.
+    // Authentication, settings mismatches, throttling and transport errors keep retrying.
+    if (parsed && Config::useTls && Config::hmacKey[0] && status >= 400 && status < 500) {
+      for (const char *known : {"SEGMENT_CONFLICT", "FINAL_SEGMENT_CONFLICT", "UNSUPPORTED_FORMAT",
+                               "PCM_LENGTH_MISMATCH", "INVALID_BOOKMARK", "CHECKSUM_MISMATCH",
+                               "INVALID_METADATA", "UPLOAD_TOO_LARGE"}) {
+        if (!strcmp(code, known)) terminalError = known;
+      }
+    }
     if (traceBench) Serial.printf("Upload response: HTTP %d, code=%s\n", status, code);
     Serial.println("No valid HTTP 200 receipt. Segment retained.");
     return false;
@@ -202,6 +214,9 @@ bool sendMultipart(Client &client, FILE *pcm, size_t pcmBytes, const String &sid
   String header = String("POST ") + endpoint + " HTTP/1.1\r\nHost: " + Config::serverHost + ":" +
                   String(Config::serverPort) + "\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=" +
                   boundary + "\r\nContent-Length: " + String(total) + "\r\n";
+  header += "X-Wearable-Device: ";
+  header += meta["device_id"].as<const char *>();
+  header += "\r\n";
   if (Config::hmacKey[0]) {
     const String digest = hexDigest(reinterpret_cast<const uint8_t *>(sidecar.c_str()), sidecar.length());
     String signature = signMessage(String("wearable-v1\nPOST\n") + endpoint + "\n" +
@@ -210,12 +225,16 @@ bool sendMultipart(Client &client, FILE *pcm, size_t pcmBytes, const String &sid
     header += "X-Wearable-Signature: " + signature + "\r\n";
   }
   if (!writeString(client, header + "\r\n") ||
-      !writeString(client, first) || !writeString(client, sidecar) || !writeString(client, second)) return false;
+      !writeString(client, first) || !writeString(client, sidecar) || !writeString(client, second))
+    return client.available() && receiptMatches(client, meta, pcmBytes);
   static uint8_t buffer[2048];
   for (size_t remaining = pcmBytes; remaining; ) {
+    feedLoopWatchdog();
+    if (client.available()) return receiptMatches(client, meta, pcmBytes);
     const size_t chunk = min(remaining, sizeof buffer);
-    if (!dockPresent() || fread(buffer, 1, chunk, pcm) != chunk ||
-        !writeAll(client, buffer, chunk, &pcmSent)) return false;
+    if (!dockPresent() || fread(buffer, 1, chunk, pcm) != chunk) return false;
+    if (!writeAll(client, buffer, chunk, &pcmSent))
+      return client.available() && receiptMatches(client, meta, pcmBytes);
     remaining -= chunk;
   }
   return writeString(client, last) && receiptMatches(client, meta, pcmBytes);
@@ -352,7 +371,12 @@ const char *lastUploadError() {
   return uploadError[0] ? uploadError : nullptr;
 }
 
+const char *terminalUploadRejection() {
+  return terminalError;
+}
+
 bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta, size_t pcmBytes) {
+  terminalError = nullptr;
   if (!dockPresent()) return false;
   FILE *pcm = fopen((base + ".pcm").c_str(), "rb");
   if (!pcm) return false;

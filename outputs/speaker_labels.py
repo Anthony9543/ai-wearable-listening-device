@@ -14,6 +14,8 @@ RATE = 16000
 MIN_TURN = 1.0
 VERIFY_WINDOW = 2.0
 DEFAULT_THRESHOLD = 0.55
+DEFAULT_CLUSTER_THRESHOLD = 0.5
+MIN_CONFIRMED_EXAMPLES = 5
 SHORT_MATCH_MAX_BOOST = 0.10
 
 
@@ -84,22 +86,27 @@ class Turn:
 
 
 class SpeakerLabeler:
-    def __init__(self, model_dir, voiceprint, threshold=DEFAULT_THRESHOLD, threads=2):
+    def __init__(self, model_dir, voiceprint, threshold=DEFAULT_THRESHOLD, threads=2,
+                 cluster_threshold=DEFAULT_CLUSTER_THRESHOLD):
         import sherpa_onnx as sherpa
 
         if not 0 <= threshold <= 1:
             raise ValueError("Speaker threshold must be between 0 and 1")
+        if not 0 < cluster_threshold <= 2:
+            raise ValueError("Speaker clustering threshold must be greater than 0 and at most 2")
         path = model_dir / "segmentation.onnx"
         if not path.is_file() or not voiceprint.is_file():
             raise ValueError("Local segmentation.onnx and an enrolled voiceprint are required")
         self.embedder = Embedder(model_dir, threads)
         self.reference = self.embedder.load_voiceprint(voiceprint)
         self.threshold = threshold
+        self.cluster_threshold = cluster_threshold
         self.short_reference = None
         short_profile = short_profile_path(voiceprint)
         if short_profile.is_file():
             with np.load(short_profile, allow_pickle=False) as profile:
-                if (profile["enrollment"].item() == fingerprint_file(voiceprint) and
+                if ("confirmed_examples" in profile and profile["confirmed_examples"].item() >= MIN_CONFIRMED_EXAMPLES and
+                        profile["enrollment"].item() == fingerprint_file(voiceprint) and
                         profile["model"].item() == fingerprint_file(model_dir / "embedding.onnx")):
                     self.short_reference = unit(profile["vector"])
                     if self.short_reference.shape != self.reference.shape:
@@ -112,7 +119,7 @@ class SpeakerLabeler:
                 provider="cpu", num_threads=threads,
             ),
             embedding=self.embedder.config,
-            clustering=sherpa.FastClusteringConfig(num_clusters=-1, threshold=0.5),
+            clustering=sherpa.FastClusteringConfig(num_clusters=-1, threshold=cluster_threshold),
             min_duration_on=0.25,
             min_duration_off=0.3,
         )
@@ -150,6 +157,8 @@ class SpeakerLabeler:
                         part.speaker_score = self.score_turn(audio, part, peers)
                     if part.speaker_score is not None and part.speaker_score >= self.threshold:
                         part.speaker = "Anthony"
+                    elif part.speaker_score is not None:
+                        part.speaker = others.setdefault(part.cluster, f"Other {len(others) + 1}")
                     labeled.append(part)
         return sorted(labeled, key=lambda turn: turn.start_s)
 
@@ -184,11 +193,13 @@ class SpeakerLabeler:
     def refine_passages(self, audio, passages, turns):
         if self.short_reference is None:
             return
+        mixed_clusters = {turn.cluster for turn in turns if turn.speaker == "Anthony"}
         for passage, candidates in overlapping(passages, turns):
             start, end = passage["start_s"], passage["end_s"]
-            if passage["speaker"] != "Unknown" or not MIN_TURN <= end - start <= 2.5:
+            if passage["speaker"] == "Anthony" or not MIN_TURN <= end - start <= 2.5:
                 continue
-            if len({turn.cluster for turn in candidates}) > 1:
+            clusters = {turn.cluster for turn in candidates}
+            if len(clusters) > 1 or (passage["speaker"] != "Unknown" and not clusters & mixed_clusters):
                 continue
             score = self.score_short(self.embedder.embedding(audio[round(start * RATE):round(end * RATE)]))
             if score >= self.threshold:

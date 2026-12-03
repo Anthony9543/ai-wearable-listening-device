@@ -52,6 +52,10 @@ class DeviceStatus(DeviceEnvelope):
     applied_revision: Offset
     applied_config: SettingsPatch | None = None
     last_error: Annotated[str, Field(pattern=r"^[A-Z0-9_]{1,64}$")] | None = None
+    rejected_count: Offset | None = None
+    last_rejected_code: Annotated[str, Field(pattern=r"^[A-Z0-9_]{1,64}$")] | None = None
+    effective_tx_quarter_dbm: Annotated[int, Field(ge=0, le=100)] | None = None
+    tx_power_source: Literal["bench_override", "device_settings"] | None = None
 
 
 def latest(connection, device, revision=None):

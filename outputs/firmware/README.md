@@ -1,6 +1,6 @@
 # XIAO ESP32-S3 Sense firmware
 
-For a USB-only first flash, use the status-capable Phase 1b sketch with synthetic capture and pass `-BenchUsbPower` when staging the private sketch. Follow the run and dock checks below.
+The supported sketch is [Phase1b/Wearable](Phase1b/Wearable/). For a USB-only first flash, use synthetic capture and pass `-BenchUsbPower` when staging. The [archived sketch](archive/DO-NOT-FLASH.md) predates the certificate-digest fix.
 
 ## Phase 1b bench variant
 
@@ -20,7 +20,7 @@ The ADC samples while undocked about once per minute, and on demand when a dock 
 
 Certificate-chain and IP SAN verification with the exact pin is the default. The Phase 1c bench override -TlsPinOnly validates the exact peer SHA-256 pin before sending any control or audio bytes, while skipping CA/SAN validation and expiry enforcement on that path. The staged LAN certificate is valid until November 24, 2027 at 7:30:10 PM ET. Plan rotation at least 30 days early. Drain queued segments with the old certificate, stage a new cert for the reserved LAN IP, flash the new pin and switch the intake certificate during the same bench window, then verify a signed synthetic upload. The firmware has a single configured pin.
 
-The approved first-flash sketch is still under Wearable. Use the existing secure synthetic steps below first. After bench acceptance, pass -Phase1b to Prepare-Config.ps1 to stage the separate Phase1b/Wearable sketch. Use the same board target, cert, key and dock input. Leaving -EnableMicrophone off keeps it synthetic.
+`Prepare-Config.ps1` always stages `Phase1b/Wearable`. Leaving `-EnableMicrophone` off keeps capture synthetic. The old `-Phase1b` switch remains accepted for existing commands.
 
 For Phase 1b only, the planned battery divider is BAT → 10 kΩ → D4/GPIO5 → 10 kΩ → GND. Share ground. Verify the midpoint with a meter before connection. The firmware averages eight ADC readings once per dock status session. It reports ADC mV and a 2× battery estimate for bench calibration. The percentage uses an approximate 1S LiPo voltage curve and can shift under load or charge. ADC sampling is on demand. The two fixed resistors still draw roughly 0.21 mA at 4.2 V. This variant uses D4 and leaves D5 available.
 
@@ -36,7 +36,7 @@ Arduino CLI 1.6.0, Espressif Arduino core 4.0.0, and ArduinoJson 7.4.3 are insta
 $cli = '.\work\arduino\arduino-cli.exe'
 $cliConfig = '.\work\arduino\arduino-cli.yaml'
 $board = 'esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default'
-& $cli --config-file $cliConfig compile --fqbn $board .\outputs\firmware\Wearable
+& $cli --config-file $cliConfig compile --fqbn $board .\outputs\firmware\Phase1b\Wearable
 ~~~
 
 For the first bench test, use the prepared TLS certificate and HMAC setup to send **synthetic** audio with the microphone disabled. Prepare-Config prompts for the Wi-Fi password locally and writes the configured sketch under work/wearable-private. Anthony will reserve 192.168.50.215 for the PC's Ethernet adapter on the router before the first flash. The staged certificate SAN and firmware pin are tied to that address and certificate. A change of address requires a matching certificate and a firmware rebuild with its new pin.
@@ -71,11 +71,13 @@ A newly booted device may have no wall-clock time. While docked, it opens a sepa
 - Wire the external LED from D3/GPIO4 through 1 kΩ to GND with the anode toward GPIO4. Slow blink means recording, solid means docked or uploading, fast blink means a storage or upload fault, and off means idle. Two quick flashes confirm a successful long-press action. GPIO21 serves as SD chip select and is never used for status. D2/GPIO3, GPIO0, and the camera controls are avoided. D4/D5 are reserved for the future divider. D8–D10 remain the SD SPI bus. The PDM microphone uses GPIO42/41. [Seeed board pin assignments](https://wiki.seeedstudio.com/xiao_esp32s3_pin_multiplexing/)
 - Use a FAT32 microSD. Files live under /wearable. The SD journal preserves segment identity and the PCM is flushed roughly once per second. On reboot the sketch finalizes recoverable whole samples under the original ID and sequence. Newly captured audio uses a new recording ID. Completed sidecars stay immutable across retries. An interruption can lose samples still buffered by the device or card.
 - If free space falls below 64 KiB, capture stops and the firmware attempts to finalize the current segment. Queued files are preserved. Successful docked uploads can free space, after which recording can resume when undocked if the button has left it enabled. An actual write failure stops capture, retains the journal and bytes for recovery, and requires a restart. Cleanup deletes only segments already acknowledged by the PC.
-- A dock-release interrupt latches even if PGOOD briefly reasserts during a socket operation. The uploader checks the latch during chunk writes and receipt reads, closes the connection on exit, and requires a fresh stable dock before retry. An already-running socket operation can return before the firmware can act on the edge. SD cleanup requires a validated receipt with matching identity, digest and byte count. If the PC committed before the connection dropped, the replay returns the original receipt.
+- Physical release must persist for 75 ms by default. Set `DOCK_RELEASE_DEBOUNCE_MS` to 50–100 ms in the private header. A confirmed release latches even if PGOOD reasserts during a socket call. Serial bench `u` releases immediately when D0 is open. SD cleanup requires a matching validated receipt. If intake committed before the connection dropped, replay returns the original receipt.
+- The 25-second loop-task watchdog is fed while uploading and hashing recovered files. Boot logs the ESP-IDF reset reason.
+- Three terminal responses for the same segment from the pinned endpoint quarantine it under `/sd/wearable/rejected/`, preserving PCM, sidecar, and rejection codes. Pending quarantine moves recover at boot. Transport, authentication, settings, and throttling errors leave files available for retry.
 
 ## Docked power and telemetry
 
-The starting TX cap is 11 dBm. Provision with -WifiTxPowerQuarterDbm to tune it in quarter-dBm units, for example 34 for 8.5 dBm or 52 for 13 dBm. At 115200 baud, serial logs both the requested and driver-reported TX cap. Per-attempt logs show the outcome, PCM bytes handed to the network client, elapsed milliseconds, and effective KiB/s including connection setup and receipt time. The 500 mA input-limit setting can leave the battery supplementing the load during transmit peaks. The TX cap and measured throughput do not establish peak battery current. Measure it during the secure synthetic upload. [TI charger datasheet](https://www.ti.com/lit/ds/symlink/bq24074.pdf) · [Espressif Wi-Fi power API](https://github.com/espressif/arduino-esp32/blob/master/libraries/WiFi/src/WiFiGeneric.h)
+Normal-mode TX defaults to `wifiTxPowerQuarterDbm=44` (11 dBm). Saved device settings can override it. USB bench uses `BENCH_WIFI_TX_QUARTER_DBM=68` (17 dBm) and takes precedence over those settings. Provision with `-WifiTxPowerQuarterDbm` or `-BenchWifiTxPowerQuarterDbm`. Status reports the driver-reported effective cap and its source. Serial records the attempted bytes, elapsed time, and KiB/s. Check peak battery current separately from throughput. [TI charger datasheet](https://www.ti.com/lit/ds/symlink/bq24074.pdf) · [Espressif Wi-Fi power API](https://github.com/espressif/arduino-esp32/blob/master/libraries/WiFi/src/WiFiGeneric.h)
 
 ## Acceptance on arrival
 

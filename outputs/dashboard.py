@@ -11,6 +11,7 @@ import sqlite3
 import time
 import ssl
 from threading import Lock
+from typing import Literal
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 from pathlib import Path
@@ -372,6 +373,11 @@ class Retention(BaseModel):
     retention_days: int = Field(ge=0, le=3650)
 
 
+class MomentReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    state: Literal["pending", "kept", "dismissed"]
+
+
 class RecentDelete(BaseModel):
     minutes: int
     confirm: bool
@@ -419,6 +425,13 @@ def active_recording(connection, device, recording):
     ).fetchone()
 
 
+def recording_moments(store, row):
+    if not row["result_path"] or row["revision"] != row["done_revision"]:
+        return []
+    candidates = sidecar(store.root / row["result_path"]).get("moments", [])
+    return [moment for moment in candidates if "id" in moment and "rules" in moment]
+
+
 def purge_recording(store, device, recording):
     try:
         with file_lock(store.root / "recording-edit.lock"):
@@ -433,6 +446,7 @@ def purge_recording(store, device, recording):
                 receipts = connection.execute("SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?", key).fetchall()
                 connection.execute("INSERT OR IGNORE INTO deleted_recordings(device_id,recording_id) VALUES (?,?)", key)
                 connection.execute("DELETE FROM recording_annotations WHERE device_id=? AND recording_id=?", key)
+                connection.execute("DELETE FROM moment_reviews WHERE device_id=? AND recording_id=?", key)
             try:
                 for receipt in receipts:
                     for suffix in (".pcm", ".json", ".pcm.tmp", ".json.tmp"):
@@ -650,6 +664,40 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 if len(matches) >= 100:
                     break
         return {"matches": matches[:100]}
+
+    @app.get("/api/moments/{device}")
+    def moments(device: Identifier, state: Literal["pending", "kept", "dismissed"] = "pending", page: int = 1):
+        if not 1 <= page <= 10000:
+            raise Rejected(422, "INVALID_PAGE", "Choose a page between 1 and 10,000")
+        items = []
+        with store.connect() as db:
+            recordings = db.execute(
+                """SELECT * FROM recordings r WHERE device_id=? AND revision=done_revision AND result_path IS NOT NULL
+                   AND NOT EXISTS(SELECT 1 FROM deleted_recordings d
+                       WHERE d.device_id=r.device_id AND d.recording_id=r.recording_id)
+                   ORDER BY changed_at DESC, recording_id LIMIT 51 OFFSET ?""", (device, (page - 1) * 50)
+            ).fetchall()
+            for row in recordings[:50]:
+                reviews = dict(db.execute(
+                    "SELECT moment_id,state FROM moment_reviews WHERE device_id=? AND recording_id=?",
+                    (device, row["recording_id"]),
+                ))
+                items.extend({**moment, "recording_id": row["recording_id"]}
+                             for moment in recording_moments(store, row)
+                             if reviews.get(moment["id"], "pending") == state)
+        return {"items": items, "has_more": len(recordings) > 50}
+
+    @app.put("/api/recordings/{device}/{recording}/moments/{moment_id}")
+    def review_moment(device: Identifier, recording: Identifier, moment_id: Identifier, update: MomentReview):
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = active_recording(db, device, recording)
+            if not row or not any(m["id"] == moment_id for m in recording_moments(store, row)):
+                raise Rejected(404, "MOMENT_NOT_FOUND", "This moment is unavailable. Refresh the inbox.")
+            db.execute("""INSERT INTO moment_reviews VALUES (?,?,?,?)
+                          ON CONFLICT(device_id,recording_id,moment_id) DO UPDATE SET state=excluded.state""",
+                       (device, recording, moment_id, update.state))
+        return {"state": update.state}
 
     @app.get("/api/recordings/{device}/{recording}/transcript")
     def read_transcript(device: Identifier, recording: Identifier):

@@ -2,7 +2,6 @@
 import argparse
 from pathlib import Path
 
-DEFAULT = Path(r"D:\AI Ecosystem\Hermes\plugins\personal-workbench\dashboard\dist")
 START = "    return h('div',null,\n"
 FOLLOWING = "      h('p',{className:'wb-muted'},'One record across chat and dashboard."
 OLD = START + FOLLOWING
@@ -26,7 +25,7 @@ def install(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dist", type=Path, default=DEFAULT)
+    parser.add_argument("--dist", type=Path, required=True)
     dist = parser.parse_args().dist
     for asset in ("index.js", "chief.js"):
         install(dist / asset)

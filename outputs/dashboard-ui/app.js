@@ -66,6 +66,7 @@ const tx = [8,20,28,34,44,52,60,68,74,76,78];
 const views = {
   home:['Daily overview','Home',''],
   recordings:['Recordings','Recordings','Listen to your recordings and review their transcripts.'],
+  moments:['Moments','Moments','Review passages matched by your local keyword rules.'],
   search:['Transcript search','Search','Find a passage and jump to that moment in the audio.'],
   settings:['Settings','Settings','Device changes apply on the next successful dock sync.'],
 };
@@ -112,10 +113,12 @@ function overview(device) {
       : s?.battery_mv==null?'Battery sense unavailable':(s.battery_mv/1000).toFixed(2)+' V'+(s.under_charge?' docked':'')+' · ADC '+(s.battery_adc_mv??'—')+' mV')+
     stat('SD free',s?.sd_free_bytes==null?'—':(s.sd_free_bytes/2**30).toFixed(1)+' GiB','microSD storage')+
     stat('Wi-Fi signal',number(s?.rssi_dbm,' dBm'),'Last reported RSSI')+'</div>'
-    +'<div class="details"><span>Recording <strong>'+escape(!s?'Unknown':s.recording_enabled?(s.recording_active?'On · capturing':'On · ready'):'Off')+'</strong></span><span>Charging <strong>'+charge+'</strong></span><span>Firmware <strong>'+escape(s?.firmware_version)+'</strong></span><span>Last seen <strong>'+escape(stamp(device?.seen_at))+'</strong></span></div></section>'
+    +'<div class="details"><span>Recording <strong>'+escape(!s?'Unknown':s.recording_enabled?(s.recording_active?'On · capturing':'On · ready'):'Off')+'</strong></span><span>Charging <strong>'+charge+'</strong></span><span>Firmware <strong>'+escape(s?.firmware_version)+'</strong></span><span>Last seen <strong>'+escape(stamp(device?.seen_at))+'</strong></span>'
+    +'<span id="effective-tx"></span></div></section>'
     +'<section class="panel">'+header('Sync & worker','sync',badge(workerLabel,worker.state==='running'?'good':worker.state==='paused'?'warn':''))
     +'<div class="sync-values"><span><strong>'+count(s?.queue_count)+'</strong> on device</span><span><strong>'+count(device?.today)+'</strong> uploaded today</span><span>Last upload <strong>'+escape(clock(device?.last_upload))+'</strong></span></div>'
-    +'<div class="failures">'+(issues||'<p class="hint">No recent upload failures</p>')+purges+'</div><div class="settings-foot"><button id="worker-control">'+(worker.paused?'Resume worker':'Pause worker')+'</button></div></section></div>'+reviewOverview(device);
+    +'<div class="failures"><p class="hint" id="rejected-count" hidden></p>'
+    +(issues||'<p class="hint">No recent upload failures</p>')+purges+'</div><div class="settings-foot"><button id="worker-control">'+(worker.paused?'Resume worker':'Pause worker')+'</button></div></section></div>'+reviewOverview(device);
 }
 function recordings() {
   let lastDay;
@@ -148,7 +151,8 @@ function settings(device) {
   const sync=agrees?badge('Applied · r'+d.revision,'good'):badge((sameRevision?'Device differs · r':'Pending report · r')+d.revision,'warn');
   return '<form id="settings-form" class="panel">'+header('Next-dock settings','settings',sync)+'<div class="fields">'
     +field('recording_enabled','Recording','<input type="checkbox" name="recording_enabled" id="recording_enabled" '+(d.recording_enabled?'checked':'')+'>',v=>v?'On':'Off')
-    +field('tx_quarter_dbm','Wi-Fi TX power','<select id="tx_quarter_dbm" name="tx_quarter_dbm">'+tx.map(n=>'<option value="'+n+'" '+(n===d.tx_quarter_dbm?'selected':'')+'>'+dbm(n)+'</option>').join('')+'</select>',dbm)
+    +field('tx_quarter_dbm','Wi-Fi TX power','<select id="tx_quarter_dbm" name="tx_quarter_dbm">'+tx.map(n=>'<option value="'+n+'" '+(n===d.tx_quarter_dbm?'selected':'')+'>'+dbm(n)+'</option>').join('')+'</select>',dbm,
+      device.status?.tx_power_source==='bench_override'?'USB bench is currently using '+escape(dbm(device.status.effective_tx_quarter_dbm))+'.':'')
     +field('segment_seconds','Segment length (seconds)',numeric('segment_seconds',15,300),v=>v+' s')
     +field('led_brightness','LED brightness (%)',numeric('led_brightness',0,100),v=>v?v+'%':'Off','0 turns the LED off, including fault indications.')
     +field('voice_sensitivity','Voice sensitivity',numeric('voice_sensitivity',0,100),String,'Reserved for future voice detection.')
@@ -158,6 +162,43 @@ function viewName() {
   const choice=location.hash.slice(1);
   return Object.hasOwn(views,choice)?choice:'home';
 }
+let momentsPage = 1, momentsState = 'pending', momentsRequest = 0;
+async function renderMoments() {
+  const device = selected;
+  const request = ++momentsRequest;
+  const states = {pending:'Pending',kept:'Kept',dismissed:'Dismissed'};
+  content.innerHTML = '<section class="panel" aria-busy="true">'+header('Review inbox','bookmark')+
+    '<label for="moment-state">Show </label><select id="moment-state">'+Object.entries(states).map(([key, label])=>
+    '<option value="'+key+'"'+(key===momentsState?' selected':'')+'>'+label+'</option>').join('')+'</select>'+
+    '<div id="moments-list"><p class="hint">Loading moments…</p></div></section>';
+  byId('moment-state').onchange = event => {
+    momentsState = event.target.value;
+    momentsPage = 1;
+    renderMoments();
+  };
+  try {
+    const result = device ? await api('/api/moments/'+encodeURIComponent(device)+'?state='+momentsState+'&page='+momentsPage)
+                          : {items:[],has_more:false};
+    if (request!==momentsRequest || viewName()!=='moments' || device!==selected) return;
+    const rows = result.items.map(item => '<article class="moment-row" data-moment="'+escape(item.id)+'" data-recording="'+escape(item.recording_id)+'">'+
+      '<button data-transcript="'+escape(item.recording_id)+'" data-offset="'+Number(item.start_s)+'">'+duration(item.start_s)+'</button>'+
+      '<div><strong>'+escape(item.speaker||'Speaker unknown')+'</strong><p>'+escape(item.text)+'</p><small>'+escape(item.rules.join(', '))+'</small></div>'+
+      '<div class="row-actions">'+(momentsState!=='kept'?'<button data-moment-state="kept">Keep</button>':'')+
+      (momentsState!=='dismissed'?'<button data-moment-state="dismissed">Dismiss</button>':'')+
+      (momentsState!=='pending'?'<button data-moment-state="pending">Restore</button>':'')+'</div></article>').join('');
+    byId('moments-list').innerHTML = (rows||'<p class="empty">No '+momentsState+' moments on this page.</p>')+
+      '<div class="pager"><button id="prev-moments" '+(momentsPage===1?'disabled':'')+'>Previous</button>'+
+      '<span>Page '+count(momentsPage)+'</span><button id="next-moments" '+(!result.has_more?'disabled':'')+'>Next</button></div>';
+    byId('prev-moments').onclick = () => { momentsPage--; renderMoments(); };
+    byId('next-moments').onclick = () => { momentsPage++; renderMoments(); };
+  } catch (error) {
+    if (request===momentsRequest && viewName()==='moments')
+      byId('moments-list').innerHTML = '<p class="empty">'+escape(error.message)+'</p>';
+  } finally {
+    if (request===momentsRequest && viewName()==='moments') content.firstElementChild?.setAttribute('aria-busy','false');
+  }
+}
+
 function render() {
   if (!data) return;
   timelineResize.disconnect();
@@ -175,6 +216,7 @@ function render() {
   content.setAttribute('aria-busy','false');
   content.innerHTML=view==='home'?home(device):view==='settings'?settings(device):view==='recordings'?recordings():'';
   if(view==='home'){renderStatus();renderDay();}
+  if(view==='moments')renderMoments();
   if(view==='recordings'){
     byId('prev-recordings').onclick=()=>{page--;refresh().catch(e=>showNotice(e.message,true));};
     byId('next-recordings').onclick=()=>{page++;refresh().catch(e=>showNotice(e.message,true));};
@@ -189,7 +231,7 @@ byId('refresh').onclick=async ()=>{
   try { await refresh(); showNotice('Updated.'); }
   catch (error) { showNotice(error.message,true); }
 };
-selector.onchange=()=>{selected=selector.value;page=1;strip=null;byId('results').hidden=true;showNotice('');refresh().catch(e=>showNotice(e.message,true));};
+selector.onchange=()=>{selected=selector.value;page=1;momentsPage=1;strip=null;byId('results').hidden=true;showNotice('');refresh().catch(e=>showNotice(e.message,true));};
 window.addEventListener('hashchange',()=>{
   showNotice('');
   if(viewName()==='home' && page!==1){
@@ -214,6 +256,14 @@ content.addEventListener('submit',event=>{
 content.addEventListener('click', event=>{
   const button=event.target.closest('button');
   if (!button) return;
+  if (button.dataset.momentState) {
+    const {recording, moment}=button.closest('[data-moment]').dataset;
+    button.disabled=true;
+    api(keyPath(selected,recording)+'/moments/'+encodeURIComponent(moment),'PUT',{state:button.dataset.momentState})
+      .then(()=>{if(viewName()==='moments')renderMoments();})
+      .catch(error=>{button.disabled=false;showNotice(error.message,true);});
+    return;
+  }
   if (button.dataset.mark!==undefined) {
     const audio=button.closest('article').querySelector('audio');
     audio.currentTime=Number(button.dataset.mark);
@@ -433,6 +483,13 @@ function renderStatus() {
   if(!row) return;
   const d=getDevice(), s=strip?strip.device:d?.status, queue=s?.queue_count;
   byId('bench-badge').hidden=!s?.bench;
+  const power=byId('effective-tx'), rejected=byId('rejected-count');
+  power.hidden=s?.effective_tx_quarter_dbm==null;
+  if(!power.hidden) power.textContent='Effective TX '+s.effective_tx_quarter_dbm/4+' dBm'+
+    (s.tx_power_source==='bench_override'?' · USB bench override':' · device settings');
+  rejected.hidden=s?.rejected_count==null;
+  if(!rejected.hidden) rejected.textContent='Segments quarantined on SD: '+count(s.rejected_count)+
+    (s.last_rejected_code?' · '+s.last_rejected_code:'');
   const charge=({charging:'Charging',done:'Full',fault:'Charge fault',not_docked:'Undocked'})[s?.charge_state] ||
     (s?.charging?'Charging':s?.docked===true?'Docked':s?.docked===false?'Undocked':'Awaiting report');
   const cell=(label,big,small,tone='')=>'<div class="status-cell '+tone+'"><span class="label">'+label+'</span><strong>'+big+'</strong><small>'+small+'</small></div>';

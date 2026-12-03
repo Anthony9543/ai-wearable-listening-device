@@ -31,6 +31,12 @@ def main():
     uri = (root / "intake.sqlite3").as_uri() + "?mode=ro"
     embedder = Embedder(args.speaker_model_dir)
     with file_lock(args.voiceprint.with_suffix(".lock")), closing(sqlite3.connect(uri, uri=True)) as db:
+        target = short_profile_path(args.voiceprint)
+        if target.is_file():
+            with np.load(target, allow_pickle=False) as profile:
+                if "confirmed_examples" not in profile:
+                    print("The worker ignores the existing short-turn profile because it has no confirmed_examples.",
+                          file=sys.stderr)
         primary = embedder.load_voiceprint(args.voiceprint)
         examples, other_checks = [], []
         for recording in dict.fromkeys(args.recording_ids):
@@ -80,7 +86,6 @@ def main():
             np.savez(data, vector=reference, enrollment=fingerprint_file(args.voiceprint),
                      model=fingerprint_file(args.speaker_model_dir / "embedding.onnx"),
                      confirmed_examples=len(examples))
-            target = short_profile_path(args.voiceprint)
             durable_write(target, data.getvalue())
             print(f"Saved local short-turn profile: {target}")
 

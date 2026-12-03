@@ -715,7 +715,9 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             bookmarks = [part["offset"]+mark/RATE for part in db.execute(
                 "SELECT marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq",(device,recording))
                 for mark in json.loads(part["marks"])]
+        artifact = sidecar(store.root / row["result_path"]) if row["result_path"] else {}
         return {"annotation":annotation,"spans":transcript(store,row,annotation["speakers"],annotation.get("anthony_passages", ())),
+                "gaps":artifact.get("gaps", []),
                 "recording":{"seconds":session[0] if session else 0,"bookmarks":bookmarks,
                              "playable":bool(row["result_path"] and row["done_revision"]==row["revision"] and not pruned)}}
 

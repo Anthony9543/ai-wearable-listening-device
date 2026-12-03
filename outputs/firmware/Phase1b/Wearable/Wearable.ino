@@ -58,11 +58,12 @@ uint32_t testCaptureStarted = 0;
 constexpr char queueDir[] = "/sd/wearable";
 constexpr char rejectedDir[] = "/sd/wearable/rejected";
 constexpr unsigned terminalRetries = 3;
+constexpr uint64_t terminalRetrySeconds = 60;
 constexpr unsigned sampleRate = 16000;
 constexpr size_t sampleBytes = 2;
 constexpr size_t fullBytes = sampleRate * sampleBytes * 300;
 constexpr int batteryPin = 5;
-constexpr char firmwareVersion[] = "1.2.0";
+constexpr char firmwareVersion[] = "1.2.1";
 constexpr size_t blockBytes = 512;
 constexpr unsigned maxBookmarks = 128;
 constexpr uint32_t flushIntervalMs = 5000;
@@ -125,6 +126,8 @@ volatile bool physicalReleased = false, physicalReleaseLatched = false;
 volatile uint32_t physicalReleaseUs = 0;
 int effectiveTxQuarterDbm = -1;
 String lastRejectedCode;
+const char *bootResetName = "UNKNOWN";
+uint64_t resetCount = 0;
 uint64_t bootSamples = 0;
 uint64_t nextRecording = 0;
 unsigned sequence = 0;
@@ -462,11 +465,37 @@ bool recoverSegment(const String &base) {
   return finalizeSegment(base, bytes, digestHex(digest));
 }
 
+const char *resetReasonName(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON: return "POWER_ON";
+    case ESP_RST_EXT: return "EXTERNAL_PIN";
+    case ESP_RST_SW: return "SOFTWARE";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INTERRUPT_WATCHDOG";
+    case ESP_RST_TASK_WDT: return "TASK_WATCHDOG";
+    case ESP_RST_WDT: return "WATCHDOG";
+    case ESP_RST_DEEPSLEEP: return "DEEP_SLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "SDIO";
+    case ESP_RST_USB: return "USB";
+    case ESP_RST_JTAG: return "JTAG";
+    case ESP_RST_EFUSE: return "EFUSE";
+    case ESP_RST_PWR_GLITCH: return "POWER_GLITCH";
+    case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP";
+    default: return "UNKNOWN";
+  }
+}
+
 bool newBootId() {
   Preferences preferences;
   if (!preferences.begin("wearable", false)) return false;
   uint64_t serial = preferences.getULong64("boot", 0);
   const bool saved = serial != UINT64_MAX && preferences.putULong64("boot", ++serial) == sizeof serial;
+  if (saved) {
+    resetCount = serial;
+    if (preferences.putString("reset-reason", bootResetName) != strlen(bootResetName))
+      Serial.println("Could not save reset reason to NVS.");
+  }
   preferences.end();
   char id[40];
   snprintf(id, sizeof id, "%012llx-%016llx",
@@ -762,17 +791,29 @@ unsigned rejectedCount() {
 }
 
 bool recordTerminalRejection(const String &base, const char *code) {
+  if (!Config::useTls || !syncedClock()) return false;
+  const uint64_t now = time(nullptr);
   const String path = base + ".retries";
   FILE *file = fopen(path.c_str(), "a+b");
   if (!file) return false;
   rewind(file);
   unsigned count = 0;
-  char line[80];
+  uint64_t latest = 0;
+  char line[96];
   while (fgets(line, sizeof line, file)) {
     feedLoopWatchdog();
-    if (strchr(line, '\n')) ++count;
+    if (!strchr(line, '\n')) continue;
+    ++count;
+    const char *timestamp = strchr(line, ' ');
+    if (timestamp) latest = max(latest, static_cast<uint64_t>(strtoull(timestamp + 1, nullptr, 10)));
   }
-  const bool written = !ferror(file) && fprintf(file, "%s\n", code) > 0 && syncFile(file);
+  if (latest && (now < latest || now - latest < terminalRetrySeconds)) {
+    fclose(file);
+    return false;
+  }
+  const bool written = !ferror(file) &&
+                       fprintf(file, "%s %llu\n", code, static_cast<unsigned long long>(now)) > 0 &&
+                       syncFile(file);
   const bool closed = fclose(file) == 0;
   if (!written || !closed || ++count < terminalRetries) return false;
   if (rename((base + ".json").c_str(), (base + ".reject").c_str()) != 0) return false;
@@ -885,6 +926,8 @@ bool sendDeviceStatus() {
   report["queue_count"] = nullptr;
   if (mounted && nextUploadPath(candidate, &queued)) report["queue_count"] = queued;
   report["rejected_count"] = mounted ? rejectedCount() : 0;
+  report["reset_reason"] = bootResetName;
+  report["reset_count"] = resetCount;
   report["last_rejected_code"] = lastRejectedCode.length() ? lastRejectedCode.c_str() : nullptr;
   if (effectiveTxQuarterDbm >= 0) {
     report["effective_tx_quarter_dbm"] = effectiveTxQuarterDbm;
@@ -1035,10 +1078,11 @@ void feedLoopWatchdog() {
 
 void setup() {
   Serial.begin(115200);
+  bootResetName = resetReasonName(esp_reset_reason());
   if (usbBench) {
     const uint32_t started = millis();
     while (!Serial && millis() - started < 2000) delay(20);
-    Serial.printf("Reset reason: %d\n", static_cast<int>(esp_reset_reason()));
+    Serial.printf("Reset reason: %s\n", bootResetName);
     if (usbMicTest)
       Serial.printf("BENCH MODE - USB microphone test. Idle at boot. Send r to record %lu seconds.\n",
                     (unsigned long)usbMicSeconds);
@@ -1058,7 +1102,7 @@ void setup() {
     }
     Serial.printf("Device: %s\n", deviceId);
   }
-  if (!usbBench) Serial.printf("Reset reason: %d\n", static_cast<int>(esp_reset_reason()));
+  if (!usbBench) Serial.printf("Reset reason: %s\n", bootResetName);
   armLoopWatchdog();
   ledcAttach(Config::statusLedPin, 5000, 8);
   const esp_timer_create_args_t timerArgs{.callback = updateLed, .name = "status-led"};
@@ -1130,7 +1174,7 @@ void loop() {
     Serial.println("Undocked.");
   }
   if (signal && !docked) {
-    if (!waitingToDock || dockInterrupted) {
+    if (!waitingToDock || dockInterrupted || stableDockRelease()) {
       dockInterrupted = false;
       clearDockRelease();
       waitingToDock = true;

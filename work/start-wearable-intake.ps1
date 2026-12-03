@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][ipaddress]$ServerIp,
     [Parameter(Mandatory)][string]$PythonExe,
-    [ValidateRange(1,65535)][int]$Port = 8765
+    [ValidateRange(1,65535)][int]$Port = 8765,
+    [switch]$AllowLegacySignedUpload
 )
 $ErrorActionPreference = 'Stop'
 $python = (Resolve-Path -LiteralPath $PythonExe).Path
@@ -14,7 +15,9 @@ foreach ($listener in Get-NetTCPConnection -LocalAddress $ServerIp.ToString() -L
     }
 }
 
-$process = Start-Process -FilePath $python -ArgumentList ('-u -B "' + $launcher + '" --host ' + $ServerIp + ' --port ' + $Port) `
+$arguments = '-u -B "' + $launcher + '" --host ' + $ServerIp + ' --port ' + $Port
+if ($AllowLegacySignedUpload) { $arguments += ' --allow-legacy-signed-upload' }
+$process = Start-Process -FilePath $python -ArgumentList $arguments `
     -WorkingDirectory (Split-Path -Parent $PSScriptRoot) -WindowStyle Hidden -Wait -PassThru `
     -RedirectStandardOutput (Join-Path $PSScriptRoot 'intake-autostart.stdout.log') `
     -RedirectStandardError (Join-Path $PSScriptRoot 'intake-autostart.stderr.log')

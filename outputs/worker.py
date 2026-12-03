@@ -50,10 +50,9 @@ def next_job(store, settle, real_model, queue_grace=120):
                    OR EXISTS (SELECT 1 FROM segments s WHERE s.device_id=r.device_id
                        AND s.recording_id=r.recording_id AND s.complete=0)
                    OR (d.seen_at>=r.changed_at AND json_extract(d.payload,'$.queue_count')=0)
-                   OR (r.changed_at<=? AND (d.seen_at IS NULL OR d.seen_at<r.changed_at OR d.seen_at<=?
-                       OR json_extract(d.payload,'$.queue_count') IS NULL)))
-                 AND r.revision - 1 = (SELECT MAX(s.segment_seq) FROM segments AS s
-                     WHERE s.device_id = r.device_id AND s.recording_id = r.recording_id)
+                   OR r.changed_at<=?)
+                 AND (r.changed_at<=? OR r.revision - 1 = (SELECT MAX(s.segment_seq) FROM segments AS s
+                     WHERE s.device_id = r.device_id AND s.recording_id = r.recording_id))
                ORDER BY r.changed_at, r.device_id, r.recording_id LIMIT 1""",
             (real_model, now - settle, now, now - queue_grace, now - queue_grace),
         ).fetchone()
@@ -65,6 +64,19 @@ def next_job(store, settle, real_model, queue_grace=120):
             (job["device_id"], job["recording_id"]),
         ).fetchall()
     return job, segments
+
+
+def segment_gaps(segments):
+    gaps = []
+    next_seq = samples = 0
+    for segment in segments:
+        seq = segment["segment_seq"]
+        if seq > next_seq:
+            gaps.append({"first_missing_seq": next_seq, "last_missing_seq": seq - 1,
+                         "audio_offset_s": samples / RATE})
+        next_seq = seq + 1
+        samples += segment["pcm_bytes"] // SAMPLE_BYTES
+    return gaps
 
 
 def stitch(store, segments, destination):
@@ -149,6 +161,7 @@ def process(store, job, segments, model, labeler=None, rules=None):
         "trust": "untrusted_observation",
         "device_id": device, "recording_id": recording, "revision": revision,
         "truncated_final": not segments[-1]["complete"],
+        "gaps": segment_gaps(segments),
         "segments": [dict(row) for row in segments],
         "wav_file": wav.name, **transcript,
     }
@@ -197,7 +210,8 @@ def main():
                         help="Clustering distance cutoff for speaker diarization (default 0.5)")
     parser.add_argument("--cpu-threads", type=int, default=2)
     parser.add_argument("--settle-seconds", type=float, default=10)
-    parser.add_argument("--queue-grace-seconds", type=float, default=120, help="Wait before falling back without a fresh queue report")
+    parser.add_argument("--queue-grace-seconds", type=float, default=120,
+                        help="Wait for late segments before processing a partial or still-queued recording")
     parser.add_argument("--once", action="store_true", help="Drain currently ready jobs and exit")
     args = parser.parse_args()
     if args.cpu_threads < 1 or any(not 0 <= value < float("inf") for value in (args.settle_seconds, args.queue_grace_seconds)):
@@ -206,6 +220,7 @@ def main():
         rules = load_rules(args.moment_rules)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         parser.error(f"Invalid moment rules: {exc}")
+    logging.basicConfig(level=logging.INFO)
     labeler = None
     if args.speaker_labels:
         if not args.model_dir:
@@ -220,7 +235,6 @@ def main():
             parser.error("Install the optional speaker requirements first")
         except (OSError, ValueError, RuntimeError) as exc:
             parser.error(str(exc))
-    logging.basicConfig(level=logging.INFO)
     store = Store(args.data_dir)
     with single_worker(store.root / "worker.lock"):
         model = load_model(args.model_dir, args.cpu_threads, args.device) if args.model_dir else None

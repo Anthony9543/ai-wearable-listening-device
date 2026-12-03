@@ -392,7 +392,7 @@ def selftest(root, args):
         check_ack(expect(client.send(*interrupted), 200), *interrupted)
         print("PASS sidecar write failure produces no ack or index row, retry replaces orphaned files", flush=True)
 
-        run_worker(data)
+        run_worker(data, "--queue-grace-seconds", "120")
         assert result(data, "gap") is None
         path, value = result(data, "ordered")
         assert [item["segment_seq"] for item in value["segments"]] == [0, 1]

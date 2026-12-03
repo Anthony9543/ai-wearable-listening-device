@@ -7,7 +7,10 @@ from storage import stable_id
 
 
 def load_rules(path=None):
-    path = path or Path(__file__).with_name("moment-rules.example.json")
+    if path is None:
+        path = Path(__file__).with_name("moment-rules.json")
+        if not path.exists():
+            path = path.with_name("moment-rules.example.json")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, list):
         raise ValueError("Moment rules must be a JSON array")

@@ -53,6 +53,8 @@ def verify_and_store(store, keys, signed, raw, audio, state=None, declared_devic
             raise Rejected(401, "INVALID_SIGNATURE", "A valid device signature is required")
         if not hmac.compare_digest(signature(secret, raw, meta.sha256), signed):
             raise Rejected(401, "INVALID_SIGNATURE", "A valid device signature is required")
+        if declared_device is None:
+            LOG.warning("Legacy signed upload from %s omitted X-Wearable-Device", meta.device_id)
     if state is not None:
         state.device_id = meta.device_id
 
@@ -107,6 +109,8 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
     async def upload(request: Request):
         signed = request.headers.get("x-wearable-signature", "")
         declared = request.headers.get("x-wearable-device")
+        if declared and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", declared):
+            request.state.device_id = declared
         if keys is not None:
             if (not re.fullmatch(r"[a-f0-9]{64}", signed) or
                     (declared is None and not allow_legacy_signed_upload) or
@@ -182,6 +186,7 @@ def main():
     parser.add_argument("--tls-cert", type=Path)
     parser.add_argument("--tls-key", type=Path)
     parser.add_argument("--insecure-bench", action="store_true", help="Allow insecure synthetic-only LAN bench intake")
+    # TODO: Review removal by 2027-01-15 after verifying the strict rollout.
     parser.add_argument("--allow-legacy-signed-upload", action="store_true",
                         help="Temporarily accept older signed firmware without X-Wearable-Device")
     args = parser.parse_args()

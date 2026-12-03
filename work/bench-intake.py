@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--site-packages", type=Path, default=root / "work/.venv/Lib/site-packages")
     parser.add_argument("--data-dir", type=Path, default=root / "work/wearable-data")
     parser.add_argument("--private-dir", type=Path, default=root / "work/wearable-private")
+    # TODO: Remove alongside the intake CLI compatibility flag (target 2027-01-15).
     parser.add_argument("--allow-legacy-signed-upload", action="store_true")
     args = parser.parse_args()
     site.addsitedir(str(args.site_packages.resolve()))

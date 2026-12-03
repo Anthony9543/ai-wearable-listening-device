@@ -114,7 +114,7 @@ function overview(device) {
     stat('SD free',s?.sd_free_bytes==null?'—':(s.sd_free_bytes/2**30).toFixed(1)+' GiB','microSD storage')+
     stat('Wi-Fi signal',number(s?.rssi_dbm,' dBm'),'Last reported RSSI')+'</div>'
     +'<div class="details"><span>Recording <strong>'+escape(!s?'Unknown':s.recording_enabled?(s.recording_active?'On · capturing':'On · ready'):'Off')+'</strong></span><span>Charging <strong>'+charge+'</strong></span><span>Firmware <strong>'+escape(s?.firmware_version)+'</strong></span><span>Last seen <strong>'+escape(stamp(device?.seen_at))+'</strong></span>'
-    +'<span id="effective-tx"></span></div></section>'
+    +'<span id="effective-tx"></span><span id="last-reset" hidden></span></div></section>'
     +'<section class="panel">'+header('Sync & worker','sync',badge(workerLabel,worker.state==='running'?'good':worker.state==='paused'?'warn':''))
     +'<div class="sync-values"><span><strong>'+count(s?.queue_count)+'</strong> on device</span><span><strong>'+count(device?.today)+'</strong> uploaded today</span><span>Last upload <strong>'+escape(clock(device?.last_upload))+'</strong></span></div>'
     +'<div class="failures"><p class="hint" id="rejected-count" hidden></p>'
@@ -344,7 +344,7 @@ const speakerLabel = span => '<strong class="'+speakerTone(span)+'"'+
   '>'+escape(span.speaker)+'</strong>';
 async function openTranscript(recording, offset=0, play=false) {
   const device=selected, dialog=byId('transcript-dialog'), detail=byId('transcript-detail');
-  const {annotation,spans,recording:rec}=await api(keyPath(device,recording)+'/transcript');
+  const {annotation,spans,gaps=[],recording:rec}=await api(keyPath(device,recording)+'/transcript');
   const speakers=[...new Set(spans.map(s=>s.id))];
   const marks=rec?.bookmarks||[];
   const markButtons=marks.map((mark,index)=>'<button class="bookmark" data-time="'+mark+'" data-label="Bookmark '+(index+1)+'"><span aria-hidden="true">◆</span> '+stampTime(mark)+'</button>').join('');
@@ -353,6 +353,9 @@ async function openTranscript(recording, offset=0, play=false) {
     return '<div class="transcript-row" id="span-'+index+'" data-mine="'+Boolean(span.is_anthony)+'"><button data-time="'+Number(span.start_s)+'" aria-label="Play from '+stampTime(span.start_s)+'">'+stampTime(span.start_s)+'</button>'+speakerLabel(span)+'<p>'+escape(span.text)+(attached.length?'<small class="marked"><span aria-hidden="true">◆</span> Bookmark '+attached.map(stampTime).join(', ')+'</small>':'')+'</p></div>';
   }).join('');
   detail.innerHTML='<div class="transcript-top"><p class="context">TRANSCRIPT</p><h2 id="transcript-title">'+escape(recording)+'</h2><p class="hint">'+(rec?lengthLabel(rec.seconds)+' · ':'')+escape(annotation.tag||'No tag')+'</p></div>'+
+    (gaps.length?'<div class="empty"><strong>Some audio segments are missing.</strong><ul>'+gaps.map(gap=>
+      '<li>At '+escape(stampTime(gap.audio_offset_s))+': missing segment '+escape(gap.first_missing_seq)+
+      (gap.first_missing_seq===gap.last_missing_seq?'':'–'+escape(gap.last_missing_seq))+'</li>').join('')+'</ul></div>':'')+
     (rec?.playable?'<audio controls preload="metadata" src="'+escape(keyPath(device,recording)+'/audio')+'" aria-label="Transcript audio"></audio>':'<p class="empty">Audio unavailable. You can still read any saved transcript.</p>')+
     (markButtons?'<div class="transcript-marks"><h3>Jump to bookmark</h3><div class="marks">'+markButtons+'</div></div>':'')+
     (spans.some(span=>span.is_anthony!==undefined)?'<label class="speaker-filter"><input type="checkbox" id="transcript-mine"> Moments I said</label><p class="empty" id="no-mine" hidden>No moments labeled Anthony in this recording.</p>':'')+
@@ -483,7 +486,10 @@ function renderStatus() {
   if(!row) return;
   const d=getDevice(), s=strip?strip.device:d?.status, queue=s?.queue_count;
   byId('bench-badge').hidden=!s?.bench;
-  const power=byId('effective-tx'), rejected=byId('rejected-count');
+  const power=byId('effective-tx'), rejected=byId('rejected-count'), reset=byId('last-reset');
+  reset.hidden=!s?.reset_reason;
+  if(!reset.hidden) reset.textContent='Last reset '+s.reset_reason.replaceAll('_',' ').toLowerCase()+
+    (s.reset_count==null?'':' · boot '+count(s.reset_count));
   power.hidden=s?.effective_tx_quarter_dbm==null;
   if(!power.hidden) power.textContent='Effective TX '+s.effective_tx_quarter_dbm/4+' dBm'+
     (s.tx_power_source==='bench_override'?' · USB bench override':' · device settings');

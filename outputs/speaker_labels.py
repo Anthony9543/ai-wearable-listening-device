@@ -1,6 +1,7 @@
 """Local ONNX diarization and optional comparison to one enrolled speaker."""
 from dataclasses import dataclass, replace
 import hashlib
+import logging
 from pathlib import Path
 import wave
 
@@ -105,9 +106,13 @@ class SpeakerLabeler:
         short_profile = short_profile_path(voiceprint)
         if short_profile.is_file():
             with np.load(short_profile, allow_pickle=False) as profile:
-                if ("confirmed_examples" in profile and profile["confirmed_examples"].item() >= MIN_CONFIRMED_EXAMPLES and
-                        profile["enrollment"].item() == fingerprint_file(voiceprint) and
-                        profile["model"].item() == fingerprint_file(model_dir / "embedding.onnx")):
+                if "confirmed_examples" not in profile:
+                    logging.getLogger(__name__).warning("Ignoring short-turn speaker profile without confirmed_examples")
+                elif profile["confirmed_examples"].item() < MIN_CONFIRMED_EXAMPLES:
+                    logging.getLogger(__name__).warning("Ignoring short-turn speaker profile with fewer than %d confirmed examples",
+                                                        MIN_CONFIRMED_EXAMPLES)
+                elif (profile["enrollment"].item() == fingerprint_file(voiceprint) and
+                      profile["model"].item() == fingerprint_file(model_dir / "embedding.onnx")):
                     self.short_reference = unit(profile["vector"])
                     if self.short_reference.shape != self.reference.shape:
                         raise ValueError("Short-turn voice profile is incompatible with enrollment")

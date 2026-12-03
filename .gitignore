@@ -43,3 +43,4 @@ build/
 # Local dashboard captures and dated hardware notes may contain device details.
 /outputs/Dashboard-Polish*-Screenshots/
 /outputs/Wearable-*.png
+/outputs/moment-rules.json

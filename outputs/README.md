@@ -1,0 +1,215 @@
+# Wearable PC intake · Phase 1
+
+The Windows PC accepts synthetic segments over HTTP and stores them in a local directory owned by this service. An HTTP 200 receipt means the service verified the segment, flushed both files, and committed its SQLite index. The worker runs in a separate process and can be stopped while gaming. The intake process has no dependency on LM Studio, Hermes, CUDA, or a model.
+
+The [XIAO firmware handoff](firmware/README.md) covers build, secure configuration, and the hardware arrival tests.
+
+## Phase 1b dashboard
+
+### Phase 1c review
+
+The approved Phase 1 first-flash source remains in firmware/Wearable. Phase 1c device changes are staged in firmware/Phase1b/Wearable. The device intentionally ends and flushes capture on stable dock assertion and resumes only after undocking, if recording is enabled. Recording while charging would require a separate product decision and bench validation.
+
+Secure upload deletion replies use HTTP 410 with `status:"deleted"` and the same `device_id`, `recording_id`, `segment_seq` and `sha256`. The device requires authenticated/pinned TLS and a complete match before clearing the local pair through its .acked marker. This also applies when raw audio has expired. Microphone recording IDs prefixed mic- require both HTTPS and HMAC at intake.
+
+Sidecars may add `battery_mv` and `dropped_samples`. The battery value is the most recent undocked BAT estimate. The sample count reflects DMA overrun events observed in the capture session and associated with the segment at finalization. It is omitted if unavailable during power-loss recovery. Status may add `charge_state` (charging, done, fault, not_docked or null), `under_charge`, `undocked_battery_mv`, `undocked_battery_at_ms` and `undocked_battery_boot_ms`. UTC time is null until the device clock is synchronized. The dashboard uses the undocked sample for percentage and exposes dock voltage separately.
+
+The dashboard includes system/light/dark themes, transcript search with timestamp seeking, editable review labels and Car/Class/Music tags, a local daily summary and a battery history. Speaker 1 is the placeholder until diarization/enrollment. Assigning Anthony manually is a label only. The Workbench extension displays local wearable health via its authenticated plugin route and supplies a two-minute in-memory snapshot of pending/held titles while the local Chief or Approvals view is open. The dashboard includes the link into native Approvals. Decisions stay in Hermes. Install or restore the link with link_hermes.py, then apply hermes_review.py. If the running Hermes dashboard has already loaded the plugin router, reload its dashboard process during a maintenance window to pick up the new route.
+
+Privacy windows act on the selected device and delete whole matching recordings. A later segment with a trusted capture timestamp overlapping a recorded privacy window receives a matching deletion receipt. Existing recordings without a trusted capture timestamp use the displayed upload-time estimate. An unseen late segment whose clock is uncertain cannot safely be assigned to a wall-clock privacy window. Raw-audio retention is off at 0 days; while the dashboard process runs it removes audio from completed faster-whisper recordings after the configured age (measured from the final ingest), preserving transcript, time and bookmark metadata. Failed or unfinished transcripts keep their audio. A retained transcript can still be searched after its audio expires.
+
+From the project root, start the dashboard with the same data directory as intake and the worker.
+
+~~~powershell
+& .\work\.venv\Scripts\python.exe .\outputs\dashboard.py --data-dir .\work\wearable-data
+~~~
+
+Open http://127.0.0.1:8766/ from the PC or use **Wearable dashboard** on the local Hermes Workbench Chief page. The dashboard binds to IPv4 loopback, validates the Host and requires same-origin requests for mutations. It serves its own local assets and WAVs. `link_hermes.py` reapplies the Chief link if a Hermes plugin update replaces the static bundle. The dashboard uses the wearable SQLite database and never writes to a Hermes database.
+
+Device values are snapshots from the last authenticated dock report. PGOOD reports valid dock power. Without a separate charge-status input, charging remains unknown. Uploaded today counts unique durable receipts by the PC's local date, including receipts for subsequently deleted recordings. Existing rows use local sidecar modification times on schema upgrade. Recordings without a trusted capture date use the upload date. Playback serves byte ranges and bookmark buttons seek into the WAV.
+
+Pause keeps the worker from starting a new job and lets the current job finish. Resume clears the pause flag. Start `worker.py` separately as usual. Re-run queues a fresh generation using the worker's installed mode, stub or faster-whisper. Delete removes raw PCM, sidecars and derived files from the PC after confirmation. A minimal index tombstone prevents old SD replays from restoring the recording. If file removal is blocked, the Sync panel offers retry. Pause the worker and let its current job finish if deletion reports it is busy. The dashboard cannot delete files directly from the device.
+
+### Phase 1b device wire contract
+
+Both controls use HTTPS with the same pinned certificate as intake, plus the per-device key. Send `POST` with `Content-Type: application/json` and a body up to 4096 bytes. Set `X-Wearable-Signature` to lowercase hex HMAC-SHA-256 over the ASCII text below. Every line ends in one LF, including the last. Use the literal path for that request and the lowercase hex SHA-256 of the exact JSON body bytes. Segment uploads keep their existing signing format.
+
+~~~text
+wearable-control-v1
+POST
+<literal request path>
+<sha256 of exact JSON body bytes>
+~~~
+
+- `POST /v1/device/status` requires the base fields `device_id`, `boot_id` and `sent_at_ms` (UTC Unix milliseconds as an integer). The report also carries `firmware_version`, `battery_adc_mv` (at D4), `battery_mv` (estimated at BAT), `battery_pct`, `docked`, `charging`, `sd_free_bytes`, `queue_count`, `recording_enabled`, `recording_active`, `rssi_dbm`, `applied_revision` and optional `last_error`. Use `null` for unavailable ADC, battery, charge, SD, queue, RSSI or error values. Returns `{"stored":true}`. The optional applied_config object reports the five actual setting values, with the same fields as the settings response except revision. An exact retry leaves Last seen unchanged. Older conflicting status returns `STALE_STATUS`.
+- `POST /v1/device/settings` sends only the three base fields. The response contains `revision`, `recording_enabled`, `tx_quarter_dbm`, `segment_seconds`, `led_brightness` and `voice_sensitivity`. The last two are integers from 0–100. Supported TX choices are `8,20,28,34,44,52,60,68,74,76,78` in quarter dBm. Segment length is a whole number from 15–300 seconds. The device persists a newer revision after draining its queue and reports the revision back. Voice sensitivity is stored for future use. LED zero turns the LED off, including its fault indicator. The TX setting is used at the next Wi-Fi association. Failed or retained uploads defer settings until the queue drains.
+- `sent_at_ms` must be within two minutes of the PC. Wrong signatures return `INVALID_SIGNATURE`, plaintext or disabled HMAC returns `SECURE_CONTROL_REQUIRED`, and out-of-window times return `STALE_CONTROL`. An unavailable device-specific revision returns `UNKNOWN_SETTINGS_REVISION`.
+- Segment sidecars may add integer `settings_revision`. Omit it for original 300-second behavior. A supplied revision selects the immutable segment length for that device. Complete segments contain exactly `segment_seconds × 16000` samples. Truncated final segments contain fewer whole samples. Old queued sidecars keep their original revision. The negotiated maximum remains 300 seconds.
+
+### Reproduce the Phase 1b tests
+
+Use a test certificate whose SAN covers 127.0.0.1 and its matching key. The harness creates its own data directory and fake-device key. Choose a fresh test root each run. Optionally pass --model-dir with a local faster-whisper model for the transcription path.
+
+~~~powershell
+& .\work\.venv\Scripts\python.exe .\outputs\phase1b_test.py --root .\work\phase1b-test --certificate .\work\test-tls-cert.pem --tls-key .\work\test-tls-key.pem
+~~~
+
+### v2 design notes
+
+- **Anthony speaker label.** Explicitly enroll about a minute of consented speech on the PC. Compute a local speaker embedding and store it separately. Compare diarized speech spans to the template. Use a confidence threshold and an unknown label for weak matches. Provide replacement and deletion of the enrollment and keep the template out of transcripts and Hermes memory.
+- **Music and speech.** Run a local windowed classifier before transcription to annotate speech, music, overlap and uncertain spans. Preserve the source WAV and classification confidence. Media classification and speaker labels remain observations for review.
+- **iPhone Shortcut events.** A future restricted LAN endpoint, `POST /v2/events/car`, could accept authenticated `car_connected` and `car_disconnected` records with an event ID and UTC timestamp. Give the phone a separate, event-only credential. Pair events into time windows, handling duplicates and missing disconnects, and annotate overlapping recordings as possible media. Leave GPS and audio out of the event payload. Extracted action items continue through the existing Y/N/H approval flow.
+
+## Run on Windows
+
+Run these PowerShell commands from the folder containing this README. This example uses Python 3.11 and uv. With a standard Python installation, the equivalent setup is a venv and pip install from the same requirements file.
+
+~~~powershell
+uv venv --python 3.11 ..\work\.venv
+uv pip install --python ..\work\.venv\Scripts\python.exe -r requirements.txt
+& ..\work\.venv\Scripts\python.exe intake.py --data-dir ..\work\wearable-data
+~~~
+
+The default listener is http://127.0.0.1:8765. For synthetic Wi-Fi tests, add --host with the PC's LAN IPv4 address. Use the address the ESP32 can route to and keep port 8765 restricted to the private LAN, with no router port forwarding. If Windows Firewall blocks other devices, allow inbound TCP 8765 for the private profile and local subnet. GET /healthz reports whether the HTTP process is up. Use a local NTFS data directory outside any synced folder.
+
+In a second terminal, run the worker against the same data directory.
+
+~~~powershell
+& ..\work\.venv\Scripts\python.exe worker.py --data-dir ..\work\wearable-data
+~~~
+
+By default it stitches WAV files and writes stub transcript JSON. Use --once --settle-seconds 0 to drain all currently eligible recordings and exit. Stop or skip the worker during gaming and start it again afterward. Keep the intake process running.
+
+For actual transcription, install requirements-worker.txt into the same environment and pass --model-dir with the path to a local faster-whisper/CTranslate2 model directory containing model.bin, config.json, and tokenizer.json. The worker uses CPU int8, two CPU threads by default, local files only, and Hugging Face offline mode. Acquire the model files separately before processing audio. Real transcription can upgrade prior stub results in place in the queue. Local pyannote and Qwen insertion points are marked in worker.py. [faster-whisper local model documentation](https://github.com/SYSTRAN/faster-whisper#model-download)
+
+## ESP32 wire contract
+
+Send HTTP POST /v1/segments to the PC on TCP 8765. For real audio use HTTPS at the same path and enable per-device HMAC. Use multipart/form-data with exactly two file parts. Include the filename parameter in each Content-Disposition. The filenames are ignored. Send Content-Length for the whole request, and end the body with the closing boundary and an optional final CRLF.
+
+| Part name | Suggested filename | Part Content-Type | Contents |
+| --- | --- | --- | --- |
+| metadata | segment.json | application/json | Original UTF-8 sidecar, up to 65,536 bytes |
+| pcm | segment.pcm | application/octet-stream | Headerless signed little-endian mono PCM |
+
+Example sidecar for segment 0. Replace the example SHA-256 with the digest of the actual PCM bytes.
+
+~~~json
+{
+  "device_id": "xiao-01",
+  "recording_id": "20261124-001",
+  "segment_seq": 0,
+  "boot_id": "boot-06",
+  "format": {"sample_rate": 16000, "bits": 16, "channels": 1},
+  "start_time": "2026-11-25T00:11:21Z",
+  "time_confidence": "synced",
+  "monotonic_sample_offset": 0,
+  "bookmarks": [16000],
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "complete": true
+}
+~~~
+
+- All fields are required. Use case-sensitive ASCII IDs of 1–64 characters. Start with a letter or digit and use letters, digits, dot, underscore, or hyphen for the remaining characters. The recording ID belongs to one device. Persist IDs, sidecars, and per-recording sequence numbers across reboot so retries use the original tuple. Start a new recording ID for each new logical recording. Within a recording start segment_seq at zero and increment by one.
+- The three integer offsets and counters (segment_seq, monotonic_sample_offset, and each bookmark) are nonnegative JSON integers up to 2^63−1. The monotonic offset counts samples since the start of the indicated boot's capture timeline and may reset with boot_id. Each bookmark is zero-based within the segment and must refer to a sample present in the file. Use [] if there are none.
+- Use RFC 3339 for start_time with an explicit timezone and at most six fractional digits. For time_confidence uncertain, use null if the wall clock is unknown, or an approximate timestamp if available. For synced, supply a timestamp. The worker orders segments by segment_seq even across reboots.
+- Complete segments contain exactly 4,800,000 samples and 9,600,000 bytes. A truncated final segment uses complete=false and contains 1–4,799,999 whole samples. The server accepts out-of-order arrival but rejects a sequence after a known truncated final segment or a truncated segment before an already stored later segment. A recording ending on a full segment simply stops uploading for that recording. Any full segment may later be followed by more segments.
+- The checksum is 64 lowercase hex characters computed over the full raw PCM. Uploads must use the tuple (device_id, recording_id, segment_seq). Identical audio and the same parsed metadata return exactly the same receipt fields. The first accepted sidecar's original bytes are kept, including whitespace.
+
+### Receipts and retries
+
+HTTP 200 returns a JSON object with status equal to stored plus receipt_id (64 lowercase hex characters), device_id, recording_id, segment_seq, sha256, and pcm_bytes. The device should verify the returned tuple, SHA-256, and byte count before deleting either SD file. A timed-out upload may already have committed, so retry with the same tuple, PCM, and sidecar. Retain both local files until that receipt has been checked.
+
+Errors from the upload handler use {"error":{"code":"…","message":"…"}}.
+
+| Status | Code | Device handling |
+| --- | --- | --- |
+| 400 / 415 | INVALID_MULTIPART, INVALID_LENGTH, EXPECTED_MULTIPART | Retain files. Correct request construction. |
+| 401 | INVALID_SIGNATURE | Retain files. Check key, device ID and signing bytes. |
+| 409 | SEGMENT_CONFLICT, FINAL_SEGMENT_CONFLICT | Retain files. Inspect ID reuse or the conflicting sequence. |
+| 413 | UPLOAD_TOO_LARGE | Retain files. Check sidecar, PCM and multipart overhead. |
+| 422 | INVALID_METADATA, UNSUPPORTED_FORMAT, PCM_LENGTH_MISMATCH, INVALID_BOOKMARK, CHECKSUM_MISMATCH | Retain files. Re-read and validate the SD files before retry. |
+| 503 | STORAGE_UNAVAILABLE | Retry the same files with backoff. |
+
+On connection failure, timeout, missing/invalid receipt, or any HTTP 5xx, back off with jitter and retry while docked or at the next dock. The HTTP server can also send a generic 503 at its concurrency limit.
+
+### HTTPS and HMAC before real audio
+
+GET /v1/time returns the PC's current UNIX seconds as {"unix_time": integer}. Use the device's pinned HTTPS clock bootstrap if the board powers on without a valid clock. The clock request carries no recording data. The firmware opens a new strictly verified HTTPS connection for uploads.
+
+Generate a self-signed TLS certificate with the PC hostname or LAN IP in its Subject Alternative Name. Keep the private key on the PC. Provision the device with the certificate and its SHA-256 DER fingerprint through a trusted setup step. Verify the peer certificate, host/IP, and pin before sending any payload. Update the device pin when rotating the certificate.
+
+Create a private JSON file mapping exact device IDs to individual, randomly generated 32-byte keys represented as 64 hex characters. For each device generate a separate key, for example with python -c "import secrets; print(secrets.token_hex(32))" using your selected Python executable. Store the file and private key outside the delivered source tree and restrict them to the service account. Start intake with both modes enabled.
+
+~~~powershell
+& ..\work\.venv\Scripts\python.exe intake.py --host YOUR_PC_IP --data-dir ..\work\wearable-data --tls-cert PATH_TO_CERT.pem --tls-key PATH_TO_KEY.pem --hmac --hmac-keys PATH_TO_KEY_MAP.json
+~~~
+
+Send X-Wearable-Signature as lowercase hex HMAC-SHA-256. Use the 32 decoded secret bytes as the HMAC key. The ASCII HMAC input is the following sequence, with a single LF byte after every line, including the last. Replace the angle-bracketed values with 64 lowercase hex characters.
+
+~~~text
+wearable-v1
+POST
+/v1/segments
+<sha256 of exact UTF-8 sidecar part bytes>
+<sha256 of exact PCM part bytes>
+~~~
+
+The server signs against the digest declared in the sidecar and then independently verifies the actual PCM digest. Multipart headers and boundaries are outside the signature. Exact signed replays are allowed for idempotent docking retries. A different metadata serialization needs a fresh signature even if it receives the same receipt. The fake device verifies the pinned certificate before sending the first HTTP request.
+
+## Storage and processing
+
+The local directory contains intake.sqlite3, SQLite's WAL side files, and segments/<receipt_id>.pcm and .json. A single write transaction reconciles racing uploads. Files are flushed with fsync and published with same-directory write-through renames before the SQLite WAL transaction commits with synchronous=FULL. An interruption before commit can leave unindexed files. Retrying that segment replaces the files for the same tuple and creates the index row when both writes succeed. Back up SQLite and the corresponding files together, preferably while both processes are stopped. [SQLite synchronous settings](https://sqlite.org/pragma.html#pragma_synchronous) · [Windows write-through rename](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
+
+The recording revision advances only on a newly committed segment. After a 10-second quiet window the worker waits for all sequences from zero through the highest known sequence, concatenates the PCM without guessing silence at reboot boundaries, and writes a WAV plus local transcript JSON under processed/. A later arrival queues a new revision, which matters for recordings ending on a full segment. Use the index's result_path only when done_revision equals revision. Older WAV/JSON revisions are kept. If processing fails, the worker records the error class and retries after 30 seconds. One worker may own a data directory. Keep each recording comfortably below the worker's 2 GiB raw ceiling, about 18.6 hours, because transcription also decodes audio into memory. Intake continues storing verified segments if processing is paused or fails.
+
+## Hermes handoff proposal
+
+Read-only inspection of the installed personal-workbench source found the chief_task plugin tool and its create and request_approval operations. The plugin already presents cards in /chief and records owner choices through /decision Y|N|H ID or the chief dashboard. The dashboard source exposes the current overview and owner decision handler. The current workbench CLI has no proposal-import command. The stock webhook path hands payload data to an agent turn, so the proposed handoff would use Hermes' documented plugin CLI registration rather than the webhook. [Hermes plugin interfaces](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins)
+
+A future local adapter would have this shape.
+
+1. The worker keeps recordings and transcripts local as untrusted observations. A later local Qwen stage may emit typed candidate proposals with stable IDs and source time ranges. It receives no tools or memory write access.
+2. An owner-invoked Hermes plugin CLI command would import a selected proposal from a fixed local outbox through the workbench's existing task creation and request_approval logic. It would validate a strict proposal schema and keep a proposal-to-task mapping for idempotent imports. Cards would use a fixed template and vetted structured fields with a local reference. Free-form transcript and model output would stay in a local review artifact, out of Hermes chat, model context and memory.
+3. The existing owner controls record Y approve, N decline, and H hold. Approval records consent for the displayed scope. Any execution requires a separate owner-authorized step with Hermes' normal tool gates. Neither the adapter nor the worker would write Hermes database files directly, write permanent memory, call tools from a proposal, or send recording data to a cloud service.
+
+The Phase 1 code contains no Hermes adapter and makes no Hermes calls.
+
+## Run the synthetic tests
+
+With no running server required, run the full harness in a disposable directory. Add --test-root ..\work\runs to retain local evidence.
+
+~~~powershell
+& ..\work\.venv\Scripts\python.exe fake_device.py
+~~~
+
+To test a running synthetic endpoint, use fake_device.py --url http://YOUR_PC_IP:8765. This mode uses a fresh recording ID and leaves the synthetic segments on the server. A signed endpoint also needs --key-file, with a key for fake-xiao. For HTTPS add --certificate and --pin-sha256. The local full self-test supports --model-dir and --speech-wav for real transcription plus --certificate, --tls-key, and --pin-sha256 to test HTTPS.
+
+## Local speaker labeling
+
+Speaker labeling is optional and runs on the PC. The worker uses sherpa-onnx CPU inference with quantized pyannote 3.0 segmentation and a 3D-Speaker CAM++ embedding model. The models are already cached in `work/speaker-models` on this PC. On another PC, install `requirements-speaker.txt` in the worker environment, save the [CAM++ model](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx) as `embedding.onnx`, and extract `model.int8.onnx` from the [segmentation release](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2) as `segmentation.onnx` in that directory. The runtime loads model files from disk.
+
+1. Collect 60–120 seconds of detected speech in Anthony-only XIAO WAVs. Several clips work well. Save the enrollment audio locally and use separate audio for evaluation.
+2. From the project root, run:
+
+   ```powershell
+   & .\work\.venv\Scripts\python.exe .\outputs\enroll_speaker.py 'C:\path\enrollment-1.wav' 'C:\path\enrollment-2.wav'
+   ```
+
+   Enrollment reports detected speech and cosine consistency. It stores the voiceprint only in the restricted, gitignored `work/wearable-private/voiceprint-anthony.npy`. Use `--replace` to explicitly replace an enrollment.
+3. Stop the current worker and start the speaker-enabled worker:
+
+   ```powershell
+   & .\work\.venv\Scripts\python.exe .\outputs\worker.py --data-dir .\work\wearable-data --model-dir .\work\model --speaker-labels --speaker-threshold 0.55
+   ```
+
+   For an existing recording, choose **Re-run** in Recordings. Transcript labels and scores stay with the local result. **Moments I said** is available in the transcript and Search. Search can list the most recent labeled passages with the text box empty.
+4. For evaluation, make a JSON array of nonoverlapping intervals with `start_s`, `end_s`, and `speaker`. Use `"Anthony"` or `"Other"` and mark speech only. Run:
+
+   ```powershell
+   & .\work\.venv\Scripts\python.exe .\outputs\accuracy_check.py 'C:\path\held-out.wav' 'C:\path\reference.json' --threshold 0.55
+   ```
+
+   Results include time-weighted accuracy, coverage, false accepts, false rejects, and seconds per audio minute. Unknown intervals count against accuracy. Turns with less than one second of continuous speech clear of another speaker remain **Unknown**. Other speaker numbers are scoped to each recording. Tune the provisional 0.55 cosine threshold on held-out recordings from the wearable.
+
+The worker also loads an optional short-turn profile alongside the voiceprint. On this PC it was built only from two passages Anthony confirmed. It rechecks short Unknown passages by their own timestamps and caps the score increase at 0.10. It leaves disagreement between detected speakers and sub-second passages unassigned. The profile is tied to the enrollment and the embedding model, so replacing either requires recalibration. The profile stays under `work/wearable-private`.
+

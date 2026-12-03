@@ -1,0 +1,9 @@
+.venv/
+data/
+__pycache__/
+*.pem
+*.key
+hmac-keys.json
+Config.h
+voiceprint-anthony.npy
+voiceprint-anthony-short.npz

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wearable · Hermes</title><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/review.css"><script type="module" src="/app.js"></script></head>
+<body>
+<a class="skip" href="#heading">Skip to dashboard content</a>
+<aside class="rail">
+  <a class="brand" href="#home" aria-label="Wearable by Hermes, home"><span class="brand-icon" data-icon="wave"></span><span class="rail-label">Wearable<small>by Hermes</small></span></a>
+  <nav id="primary-nav" aria-label="Wearable dashboard">
+    <a href="#home" data-nav="home" aria-label="Home" title="Home"><span data-icon="home"></span><span class="rail-label">Home</span></a>
+    <a href="#recordings" data-nav="recordings" aria-label="Recordings" title="Recordings"><span data-icon="layers"></span><span class="rail-label">Recordings</span></a>
+    <a href="#search" data-nav="search" aria-label="Search" title="Search"><span data-icon="search"></span><span class="rail-label">Search</span></a>
+    <a href="#settings" data-nav="settings" aria-label="Settings" title="Settings"><span data-icon="settings"></span><span class="rail-label">Settings</span></a>
+  </nav>
+  <div class="rail-foot"><div class="rail-worker" id="rail-worker"><span class="signal"></span><span class="rail-label">Worker <b id="worker-state">…</b></span></div>
+  <button id="close-rail" type="button">Collapse sidebar</button>
+  <a class="workbench" href="http://127.0.0.1:9123/" title="Open Hermes Workbench" aria-label="Open Hermes Workbench"><span data-icon="external"></span><span class="rail-label">Hermes Workbench</span></a></div>
+</aside>
+<main><div class="app-bar"><div class="breadcrumb"><button id="rail-toggle" type="button" aria-controls="primary-nav" aria-label="Collapse sidebar" title="Collapse sidebar"><span data-icon="sidebar"></span></button><span class="crumb-parent">Workspace</span><span class="crumb-divider" aria-hidden="true">/</span><b id="page-context">Home</b></div>
+<div class="toolbar"><label class="sr-only" for="device">Device</label><select id="device" hidden></select><div class="appearance"><span data-icon="theme"></span><label class="sr-only" for="theme">Appearance</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div><button id="refresh" type="button" aria-label="Refresh dashboard" title="Refresh dashboard"><span data-icon="sync"></span></button></div></div>
+<header class="top"><div><h1 id="heading" tabindex="-1">Daily overview</h1><p id="page-description"></p></div></header>
+<div id="notice" role="status" hidden></div>
+<section id="search-area" hidden><form id="transcript-search" class="panel search-form"><label for="query">Search transcript text</label><div><input id="query" placeholder="Enter a word or phrase" maxlength="200" required><button class="primary">Search</button></div><label class="speaker-filter"><input id="search-mine" type="checkbox"> Moments I said</label></form><section id="results" class="panel spacer" hidden aria-live="polite"></section></section>
+<div id="content" aria-live="off" aria-busy="true"><span class="sr-only" role="status">Loading dashboard</span><div class="skeleton"></div><div class="skeleton tall"></div></div>
+</main>
+<dialog id="transcript-dialog" aria-labelledby="transcript-title"><div id="transcript-detail"></div><form method="dialog" class="dialog-close"><button>Close</button></form></dialog>
+<dialog id="confirm" aria-labelledby="delete-title"><form method="dialog"><h2 id="delete-title">Confirm deletion</h2><p id="delete-description"></p><div class="dialog-actions"><button value="cancel" autofocus>Cancel</button><button class="danger" value="delete">Delete</button></div></form></dialog>
+</body></html>

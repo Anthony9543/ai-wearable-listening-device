@@ -1,0 +1,775 @@
+"""Loopback web UI for the service-owned wearable data."""
+import argparse
+import asyncio
+from collections import Counter, defaultdict
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from datetime import date, datetime, timedelta
+from functools import lru_cache
+import json
+import re
+import sqlite3
+import time
+import ssl
+from threading import Lock
+from urllib.parse import urlsplit
+from urllib.request import HTTPSHandler, ProxyHandler, build_opener
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+import uvicorn
+
+from device_control import SettingsPatch, TX_VALUES, latest
+from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
+from storage import Store, file_lock, stable_id
+from dashboard_review import alerts, retention
+
+ASSETS = Path(__file__).resolve().parent / "dashboard-ui"
+MAX_SEGMENT_SECONDS = FULL_BYTES / (RATE * SAMPLE_BYTES)
+
+
+def worker_state(store, paused):
+    path = store.root / "worker.lock"
+    online = False
+    try:
+        if not path.exists() or path.stat().st_size == 0:
+            # Windows refuses a byte read/write while another process owns the
+            # exclusive byte-range lock. The marker makes an EOF probe useful.
+            with path.open("ab", buffering=0) as handle:
+                handle.write(b"\0")
+        with path.open("rb", buffering=0) as handle:
+            handle.read(1)
+    except PermissionError:
+        online = True
+    except OSError:
+        pass
+    return {"state": "paused" if paused else "running" if online else "offline",
+            "online": online, "paused": paused}
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+@lru_cache(maxsize=8192)
+def cached_sidecar(path, modified_ns):
+    return read_json(path)
+
+
+def sidecar(path):
+    try:
+        return cached_sidecar(path, path.stat().st_mtime_ns)
+    except OSError:
+        return {}
+
+
+def local_bounds(day):
+    return (datetime.combine(day, datetime.min.time()).timestamp(),
+            datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp())
+
+
+class DayIndex:
+    """Disposable, indexed projection of committed intake sidecars."""
+    def __init__(self, store):
+        self.store = store
+        self.path = store.root / "dashboard-days.sqlite3"
+        self.lock = Lock()
+        with self.connect() as db:
+            db.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS span (
+                    source_id INTEGER PRIMARY KEY, device TEXT, recording TEXT, seq INTEGER,
+                    seconds REAL, captured REAL, fallback REAL, marks TEXT, mv INTEGER,
+                    start REAL, end REAL, offset REAL);
+                CREATE INDEX IF NOT EXISTS span_day ON span(device,start);
+                CREATE INDEX IF NOT EXISTS span_record ON span(device,recording,seq);
+                CREATE TABLE IF NOT EXISTS session (
+                    device TEXT, recording TEXT, started REAL, seconds REAL, trusted INTEGER,
+                    PRIMARY KEY(device,recording));
+                CREATE INDEX IF NOT EXISTS session_device_time ON session(device,started DESC,recording);
+                CREATE INDEX IF NOT EXISTS session_time ON session(started DESC,device,recording);
+                CREATE TABLE IF NOT EXISTS checkpoint (
+                    id INTEGER PRIMARY KEY CHECK(id=1), inode TEXT, source_id INTEGER);
+                CREATE TABLE IF NOT EXISTS retry (source_id INTEGER PRIMARY KEY);
+                DROP TABLE IF EXISTS identity;
+            """)
+
+    @contextmanager
+    def connect(self):
+        with closing(sqlite3.connect(self.path, timeout=15, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA main.secure_delete=ON")
+            db.execute("ATTACH DATABASE ? AS intake", (self.store.db.as_uri()+"?mode=ro",))
+            with db:
+                yield db
+
+    def ensure(self):
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN")
+            stat = self.store.db.stat()
+            identity = f"{stat.st_dev}:{stat.st_ino}"
+            found = db.execute("SELECT inode,source_id FROM checkpoint WHERE id=1").fetchone()
+            head = db.execute("SELECT COALESCE(MAX(rowid),0) FROM intake.segments").fetchone()[0]
+            current = found and found["inode"] == identity and found["source_id"] <= head
+            if not current:
+                db.execute("DELETE FROM span")
+                db.execute("DELETE FROM session")
+                db.execute("DELETE FROM retry")
+            after = found["source_id"] if current else 0
+            fields = """SELECT s.rowid AS source_id,s.device_id,s.recording_id,s.segment_seq,
+                s.receipt_id,s.pcm_bytes,s.ingested_at,r.changed_at FROM intake.segments s
+                JOIN intake.recordings r USING(device_id,recording_id)"""
+            active = """NOT EXISTS(SELECT 1 FROM intake.deleted_recordings d
+                WHERE d.device_id=s.device_id AND d.recording_id=s.recording_id)"""
+            rows = db.execute(fields+" WHERE s.rowid>? AND "+active,(after,)).fetchall()
+            rows.extend(db.execute(fields+" JOIN retry q ON q.source_id=s.rowid WHERE "+active))
+            changed = set()
+            values = []
+            pending = []
+            for row in rows:
+                meta = read_json(self.store.segments / (row["receipt_id"]+".json"))
+                if not isinstance(meta,dict) or "time_confidence" not in meta or "bookmarks" not in meta:
+                    pending.append((row["source_id"],))
+                    continue
+                captured = None
+                if meta.get("time_confidence") == "synced" and meta.get("start_time"):
+                    try:
+                        captured = datetime.fromisoformat(meta["start_time"]).timestamp()
+                    except ValueError:
+                        pass
+                changed.add((row["device_id"],row["recording_id"]))
+                values.append((row["source_id"],row["device_id"],row["recording_id"],row["segment_seq"],
+                               row["pcm_bytes"]/(RATE*SAMPLE_BYTES),captured,row["ingested_at"] or row["changed_at"],
+                               json.dumps(meta.get("bookmarks",[])),meta.get("battery_mv")))
+            db.executemany("INSERT INTO span VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)",values)
+            db.executemany("DELETE FROM retry WHERE source_id=?",((value[0],) for value in values))
+            db.executemany("INSERT OR IGNORE INTO retry VALUES (?)",pending)
+            if not current or after != head:
+                db.execute("INSERT OR REPLACE INTO checkpoint VALUES (1,?,?)",(identity,head))
+            for key in changed:
+                self.reflow(db,key)
+            self.prune_deleted(db)
+
+    @staticmethod
+    def prune_deleted(db):
+        deleted = "SELECT device_id,recording_id FROM intake.deleted_recordings"
+        db.execute("DELETE FROM span WHERE (device,recording) IN ("+deleted+")")
+        db.execute("DELETE FROM session WHERE (device,recording) IN ("+deleted+")")
+        db.execute("""DELETE FROM retry WHERE EXISTS (
+            SELECT 1 FROM intake.segments s JOIN intake.deleted_recordings d USING(device_id,recording_id)
+            WHERE s.rowid=retry.source_id)""")
+
+    def forget_deleted(self):
+        with self.lock, self.connect() as db:
+            self.prune_deleted(db)
+
+    def privacy_candidates(self, device, start, end):
+        self.ensure()
+        with self.lock, self.connect() as db:
+            head = db.execute("SELECT source_id FROM checkpoint WHERE id=1").fetchone()[0]
+            if db.execute("""SELECT 1 FROM retry q JOIN intake.segments s ON s.rowid=q.source_id
+                          WHERE s.device_id=? LIMIT 1""",(device,)).fetchone():
+                raise Rejected(503,"SIDECAR_UNAVAILABLE","Segment metadata is unavailable. Retry the privacy delete once it can be read.")
+            keys = db.execute("""SELECT DISTINCT recording FROM span
+                WHERE device=? AND start>=? AND start<=? AND end>?
+                  AND NOT EXISTS(SELECT 1 FROM intake.deleted_recordings d
+                      WHERE d.device_id=span.device AND d.recording_id=span.recording)""",
+                (device,start-MAX_SEGMENT_SECONDS,end,start)).fetchall()
+        return head,[row["recording"] for row in keys]
+
+    @staticmethod
+    def reflow(db, key):
+        offset, anchor = 0, None
+        starts, trusted, projected = [], [], []
+        for span in db.execute("SELECT * FROM span WHERE device=? AND recording=? ORDER BY seq",key):
+            captured = span["captured"]
+            start = captured if captured is not None else (anchor+offset if anchor is not None else span["fallback"])
+            anchor = start-offset
+            starts.append(start)
+            if captured is not None:
+                trusted.append(captured)
+            projected.append((start,start+span["seconds"],offset,span["source_id"]))
+            offset += span["seconds"]
+        db.executemany("UPDATE span SET start=?,end=?,offset=? WHERE source_id=?",projected)
+        db.execute("INSERT OR REPLACE INTO session VALUES (?,?,?,?,?)",
+                   (*key,min(trusted or starts),offset,int(bool(trusted))))
+
+    def battery(self, device):
+        if not device:
+            return []
+        now = time.time()
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("""SELECT start AS time,mv FROM span
+                WHERE device=? AND start BETWEEN ? AND ? AND mv IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM intake.deleted_recordings d WHERE d.device_id=span.device AND d.recording_id=span.recording)
+                ORDER BY start""",(device,now-86400,now))]
+
+    def recording(self, db, row, limit=None):
+        sql = "SELECT marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq"
+        bookmarks = [round(part["offset"]+mark/RATE,3)
+                     for part in db.execute(sql,(row["device"],row["recording"]))
+                     for mark in json.loads(part["marks"])]
+        return {"device_id":row["device"],"recording_id":row["recording"],"timestamp":row["started"],
+                "time_uncertain":not bool(row["trusted"]),"seconds":row["seconds"],
+                "bookmarks":bookmarks[:limit],"state":recording_state(row),
+                "playable":bool(row["done_revision"]==row["revision"] and row["result_path"] and row["audio_pruned"] is None),
+                "tag":json.loads(row["annotation"] or "{}").get("tag",""),
+                "error":row["last_error"],"pruned":row["audio_pruned"] is not None}
+
+    def page(self, device, page, size):
+        self.ensure()
+        query = """SELECT s.*, r.revision,r.done_revision,r.result_path,r.result_engine,r.last_error,
+                   p.purged AS audio_pruned,a.payload AS annotation FROM session s
+                   JOIN intake.recordings r ON r.device_id=s.device AND r.recording_id=s.recording
+                   LEFT JOIN intake.pruned_audio p ON p.device_id=s.device AND p.recording_id=s.recording
+                   LEFT JOIN intake.recording_annotations a ON a.device_id=s.device AND a.recording_id=s.recording
+                   WHERE NOT EXISTS(SELECT 1 FROM intake.deleted_recordings d
+                       WHERE d.device_id=s.device AND d.recording_id=s.recording)"""
+        args = ()
+        if device is not None:
+            query += " AND s.device=?"
+            args = (device,)
+        with self.connect() as db:
+            rows = db.execute(query+" ORDER BY started DESC,s.device,s.recording LIMIT ? OFFSET ?",
+                              (*args,size+1,(page-1)*size)).fetchall()
+            return [self.recording(db,row,limit=40) for row in rows[:size]], len(rows)>size
+
+    def day(self, device, day):
+        self.ensure()
+        lower, upper = local_bounds(day)
+        query = """SELECT s.*,r.done_revision,r.revision,r.result_engine,r.last_error,r.result_path,a.payload
+              FROM span s JOIN intake.recordings r ON r.device_id=s.device AND r.recording_id=s.recording
+              LEFT JOIN intake.recording_annotations a ON a.device_id=s.device AND a.recording_id=s.recording
+              WHERE s.device=? AND s.start>=? AND s.start<? AND s.end>? AND NOT EXISTS(
+                  SELECT 1 FROM intake.deleted_recordings d WHERE d.device_id=s.device AND d.recording_id=s.recording)
+              ORDER BY s.start,s.seq"""
+        with self.connect() as db:
+            rows = db.execute(query,(device,lower-MAX_SEGMENT_SECONDS,upper,lower)).fetchall()
+        blocks, jobs, spans_by_record, totals = [], {}, {}, {"seconds":0,"bookmarks":0,"transcribed":0,"waiting":0,"stub":0}
+        for row in rows:
+            start,end=max(lower,row["start"]),min(upper,row["end"])
+            state = recording_state(row)
+            key = row["recording"]
+            jobs[key] = state
+            if key not in spans_by_record:
+                note = json.loads(row["payload"] or "{}")
+                spans_by_record[key] = transcript(self.store, row, note.get("speakers", {}), note.get("anthony_passages", ()))
+            marks = [row["start"]+value/RATE for value in json.loads(row["marks"])
+                     if lower <= row["start"]+value/RATE < upper]
+            blocks.append({"recording":key,"seq":row["seq"],"start":start,"end":end,
+                           "offset":row["offset"]+start-row["start"],"bookmarks":marks,
+                           "state":state,"uncertain":row["captured"] is None})
+            totals["seconds"] += end-start
+            totals["bookmarks"] += len(marks)
+        # Use the selected segment ranges to exclude speech from the same session
+        # that belongs to a different day. De-duplicate crossing utterances.
+        windows = defaultdict(list)
+        for block in blocks:
+            windows[block["recording"]].append((block["offset"],block["offset"]+block["end"]-block["start"]))
+        people, topics = set(), Counter()
+        ignored = {"about","after","again","could","going","really","there","their","these","think",
+                   "those","today","would","which","should","where","while","right"}
+        for key, speeches in spans_by_record.items():
+            for speech in speeches:
+                if any(speech["end_s"]>a and speech["start_s"]<b for a,b in windows[key]):
+                    people.add(speech["speaker"])
+                    topics.update(w for w in re.findall(r"\b[a-zA-Z]{5,}\b",speech["text"].lower()) if w not in ignored)
+        totals["transcribed"] = sum(s=="faster-whisper" for s in jobs.values())
+        totals["waiting"] = sum(s in ("queued","failed") for s in jobs.values())
+        totals["stub"] = sum(s=="stub" for s in jobs.values())
+        return {"day":day.isoformat(),"start":lower,"end":upper,"blocks":blocks,"totals":totals,
+                "summary":{"people":sorted(people),"topics":[word for word,_ in topics.most_common(6)]}}
+
+
+def recording_state(row):
+    if row["last_error"]:
+        return "failed"
+    return (row["result_engine"] or "queued") if row["done_revision"]==row["revision"] else "queued"
+
+
+class DashboardStatus:
+    """Cache disk accounting and a fixed, read-only intake health probe."""
+    def __init__(self, store, intake_url, intake_ca):
+        self.store = store
+        self.url = intake_url
+        parsed = urlsplit(intake_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+            raise ValueError("Intake health URL must be an HTTP(S) address")
+        context = ssl.create_default_context(cafile=str(intake_ca) if intake_ca else None)
+        self.opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+        self.lock = Lock()
+        self.checked = float("-inf")
+        self.disk_checked = float("-inf")
+        self.available = False
+        self.used = 0
+
+    def snapshot(self, device):
+        with self.lock:
+            now = time.monotonic()
+            if now - self.checked >= 15:
+                self.checked = now
+                try:
+                    with self.opener.open(self.url, timeout=1.5) as reply:
+                        self.available = json.loads(reply.read(1024)).get("status") == "up"
+                except (OSError, ValueError, AttributeError):
+                    self.available = False
+            if now - self.disk_checked >= 900:
+                self.disk_checked = now
+                self.used = 0
+                roots = (self.store.segments, self.store.root / "processed")
+                candidates = [self.store.db, self.store.db.with_name(self.store.db.name+"-wal")]
+                for root in roots:
+                    if not root.is_symlink():
+                        candidates.extend(root.rglob("*"))
+                for path in candidates:
+                    try:
+                        if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(self.store.root):
+                            self.used += path.stat().st_size
+                    except OSError:
+                        continue
+        with self.store.connect() as db:
+            row = db.execute("SELECT seen_at,payload FROM device_status WHERE device_id=?", (device,)).fetchone()
+            last_upload = db.execute("SELECT MAX(ingested_at) FROM segments WHERE device_id=?", (device,)).fetchone()[0]
+            paused = bool(db.execute("SELECT paused FROM worker_control WHERE id=1").fetchone()[0])
+        return {"intake_up":self.available, "storage_bytes":self.used,
+                "device":json.loads(row["payload"]) if row else None, "seen_at":row["seen_at"] if row else last_upload,
+                "last_upload":last_upload, "worker":worker_state(self.store,paused)}
+
+
+class SaveSettings(SettingsPatch):
+    expected_revision: Offset
+
+
+class ConfirmDelete(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    confirm: Identifier
+
+
+class Pause(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    paused: bool
+
+
+class ConfirmedPassage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    start_s: float = Field(ge=0, allow_inf_nan=False)
+    end_s: float = Field(gt=0, allow_inf_nan=False)
+    text: str = Field(min_length=1, max_length=1000)
+
+
+class ReviewUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    tag: str = Field(pattern=r"^(|Car|Class|Music)$")
+    speakers: dict[str, str] = Field(max_length=64)
+    anthony_passages: list[ConfirmedPassage] | None = Field(default=None, max_length=100)
+
+
+class Retention(BaseModel):
+    retention_days: int = Field(ge=0, le=3650)
+
+
+class RecentDelete(BaseModel):
+    minutes: int
+    confirm: bool
+
+
+class PendingItem(BaseModel):
+    id: str = Field(max_length=80)
+    title: str = Field(max_length=250)
+    state: str = Field(pattern=r"^(pending|held)$")
+
+
+class PendingSnapshot(BaseModel):
+    items: list[PendingItem] = Field(max_length=20)
+
+
+def passage_matches(span, passage):
+    return (span["text"].strip().casefold() == passage["text"].strip().casefold() and
+            abs(span["start_s"] - passage["start_s"]) <= 0.5 and
+            abs(span["end_s"] - passage["end_s"]) <= 0.5)
+
+
+def transcript(store, row, names, anthony_passages=()):
+    if not row["result_path"]:
+        return []
+    artifact = store.root / row["result_path"]
+    spans = []
+    for span in sidecar(artifact).get("utterances", []):
+        key = span.get("speaker") or "Speaker 1"
+        item = {"id": key, "speaker": names.get(key, key),
+                "start_s": span["start_s"], "end_s": span["end_s"], "text": span["text"]}
+        if "speaker_score" in span:
+            item.update(speaker_score=span["speaker_score"], is_anthony=key == "Anthony")
+        if any(passage_matches(span, passage) for passage in anthony_passages):
+            item.update(id="Anthony", speaker="Anthony", speaker_score=None,
+                        is_anthony=True, speaker_source="owner_confirmed")
+        spans.append(item)
+    return spans
+
+
+def active_recording(connection, device, recording):
+    return connection.execute(
+        """SELECT * FROM recordings r WHERE device_id=? AND recording_id=?
+           AND NOT EXISTS (SELECT 1 FROM deleted_recordings d WHERE d.device_id=r.device_id
+           AND d.recording_id=r.recording_id)""", (device, recording)
+    ).fetchone()
+
+
+def purge_recording(store, device, recording):
+    try:
+        with file_lock(store.root / "recording-edit.lock"):
+            key = (device, recording)
+            with store.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute("SELECT 1 FROM recordings WHERE device_id=? AND recording_id=?", key).fetchone()
+                if not row and not connection.execute(
+                    "SELECT 1 FROM deleted_recordings WHERE device_id=? AND recording_id=?", key
+                ).fetchone():
+                    raise Rejected(404, "RECORDING_NOT_FOUND", "Recording not found")
+                receipts = connection.execute("SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?", key).fetchall()
+                connection.execute("INSERT OR IGNORE INTO deleted_recordings(device_id,recording_id) VALUES (?,?)", key)
+                connection.execute("DELETE FROM recording_annotations WHERE device_id=? AND recording_id=?", key)
+            try:
+                for receipt in receipts:
+                    for suffix in (".pcm", ".json", ".pcm.tmp", ".json.tmp"):
+                        (store.segments / (receipt["receipt_id"] + suffix)).unlink(missing_ok=True)
+                root = store.root / "processed"
+                folder = root / stable_id(*key)
+                if folder.exists():
+                    if folder.resolve().parent != root.resolve() or folder.is_symlink():
+                        raise OSError("Unsafe processed path")
+                    for child in folder.iterdir():
+                        child.unlink()
+                    folder.rmdir()
+            except OSError as exc:
+                raise Rejected(503, "PURGE_PENDING", "Recording hidden. Retry file removal from Sync.") from exc
+            with store.connect() as connection:
+                connection.execute("UPDATE deleted_recordings SET purged=1 WHERE device_id=? AND recording_id=?", key)
+    except OSError as exc:
+        raise Rejected(409, "WORKER_BUSY", "Pause the worker and retry after it finishes its current job") from exc
+
+
+def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", intake_ca=None):
+    store = Store(data_dir)
+    status = DashboardStatus(store,intake_url,intake_ca)
+    day_index = DayIndex(store)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async def maintain():
+            while True:
+                await asyncio.to_thread(retention, store, lambda data, d, r: purge_recording(data, d, r))
+                await asyncio.sleep(60)
+        task = asyncio.create_task(maintain())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    hermes_origins = {"http://localhost:9123", "http://127.0.0.1:9123"}
+    pending_snapshot = None
+
+    @app.middleware("http")
+    async def local_only(request: Request, call_next):
+        host = request.headers.get("host")
+        if host not in hosts:
+            return JSONResponse({"error": {"message": "Use the local dashboard address"}}, 403)
+        if request.url.path == "/api/hermes/pending":
+            origin = request.headers.get("origin")
+            if origin not in hermes_origins:
+                return JSONResponse({"error":{"message":"Local Hermes origin required"}},403)
+            headers = {"Access-Control-Allow-Origin": origin, "Vary": "Origin",
+                       "Access-Control-Allow-Methods": "POST",
+                       "Access-Control-Allow-Headers": "Content-Type, X-Wearable-Hermes"}
+            if request.method == "OPTIONS":
+                return JSONResponse({}, headers=headers)
+            if request.method != "POST" or request.headers.get("x-wearable-hermes") != "1":
+                return JSONResponse({"error":{"message":"Local Hermes request required"}},403,headers=headers)
+            response = await call_next(request)
+            response.headers.update(headers)
+            return response
+        if request.method not in ("GET", "HEAD") and (
+            request.headers.get("origin") != f"http://{host}" or
+            request.headers.get("x-wearable-dashboard") != "1"
+        ):
+            return JSONResponse({"error": {"message": "Dashboard controls require a same-origin request"}}, 403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; "
+            "media-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+        )
+        return response
+
+    @app.exception_handler(Rejected)
+    async def rejected(_request, exc):
+        return JSONResponse({"error": {"code": exc.code, "message": str(exc)}}, exc.status)
+
+    @app.get("/")
+    def index():
+        return FileResponse(ASSETS / "index.html", media_type="text/html")
+
+    @app.get("/app.js")
+    def javascript():
+        return FileResponse(ASSETS / "app.js", media_type="text/javascript")
+
+    @app.get("/theme.js")
+    def theme_script():
+        return FileResponse(ASSETS / "theme.js", media_type="text/javascript")
+
+    @app.get("/style.css")
+    def css():
+        return FileResponse(ASSETS / "style.css", media_type="text/css")
+
+    @app.get("/review.css")
+    def review_css():
+        return FileResponse(ASSETS / "review.css", media_type="text/css")
+
+    @app.get("/api/status")
+    def status_strip(device: Identifier | None = None):
+        return status.snapshot(device)
+
+    @app.get("/api/day/{device}")
+    def recording_day(device: Identifier, day: date):
+        return day_index.day(device,day)
+
+    @app.get("/api/overview")
+    def overview(device: Identifier | None = None, page: int = 1):
+        if not 1 <= page <= 10000:
+            raise Rejected(422,"INVALID_PAGE","Choose a page between 1 and 10,000")
+        requested = device
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with store.connect() as connection:
+            connection.execute("BEGIN")
+            devices = connection.execute(
+                """SELECT device_id FROM device_status UNION SELECT device_id FROM segments
+                   UNION SELECT device_id FROM device_settings ORDER BY device_id"""
+            ).fetchall()
+            cards = []
+            for item in devices:
+                device = item["device_id"]
+                row = connection.execute("SELECT seen_at,payload FROM device_status WHERE device_id=?", (device,)).fetchone()
+                sync = connection.execute(
+                    """SELECT count(*) FILTER (WHERE ingested_at>=?) AS today, max(ingested_at) AS last_upload
+                       FROM segments WHERE device_id=?""", (today, device),
+                ).fetchone()
+                status = json.loads(row["payload"]) if row else None
+                applied = latest(connection, device, status["applied_revision"]) if status else None
+                if applied and status.get("applied_config"):
+                    applied.update(status["applied_config"])
+                cards.append({"id": device, "status": status, "desired": latest(connection, device),
+                              "applied": applied, "seen_at": row["seen_at"] if row else sync["last_upload"], **dict(sync)})
+            paused = bool(connection.execute("SELECT paused FROM worker_control WHERE id=1").fetchone()[0])
+            failures = connection.execute("SELECT happened,device_id,code,source FROM failures ORDER BY id DESC LIMIT 12").fetchall()
+            purges = connection.execute("SELECT device_id,recording_id FROM deleted_recordings WHERE purged=0 LIMIT 50").fetchall()
+            days = connection.execute("SELECT retention_days FROM dashboard_policy WHERE id=1").fetchone()[0]
+        requested = requested if requested is not None else (cards[0]["id"] if cards else None)
+        recordings, more = day_index.page(requested,page,50)
+        return {"devices": cards, "worker": worker_state(store, paused), "failures": [dict(row) for row in failures],
+                "recordings": recordings, "purge_pending": [dict(row) for row in purges],
+                "retention_days": days, "alerts": alerts(cards),
+                "pending_items": pending_snapshot[1] if pending_snapshot and time.monotonic() - pending_snapshot[0] < 120 else None,
+                "page":page,"has_more":more,"battery":day_index.battery(requested)}
+
+    @app.post("/api/hermes/pending")
+    def pending(update: PendingSnapshot):
+        nonlocal pending_snapshot
+        pending_snapshot = (time.monotonic(), [item.model_dump() for item in update.items])
+        return {"stored": True}
+
+    @app.get("/api/health-alerts")
+    def health_alerts():
+        with store.connect() as db:
+            rows = db.execute("""SELECT device_id AS id, seen_at, payload,
+                (SELECT MAX(s.ingested_at) FROM segments s WHERE s.device_id=d.device_id) AS last_upload FROM device_status d
+                UNION ALL SELECT s.device_id, NULL, NULL, MAX(s.ingested_at) FROM segments s
+                WHERE NOT EXISTS(SELECT 1 FROM device_status d WHERE d.device_id=s.device_id) GROUP BY s.device_id""")
+            return {"alerts": alerts([{"id": r["id"], "seen_at": r["seen_at"], "last_upload": r["last_upload"],
+                                      "status": json.loads(r["payload"]) if r["payload"] else None} for r in rows])}
+
+    @app.put("/api/retention")
+    def policy(update: Retention):
+        with store.connect() as db:
+            db.execute("UPDATE dashboard_policy SET retention_days=? WHERE id=1", (update.retention_days,))
+        return {"retention_days": update.retention_days}
+
+    @app.post("/api/privacy/{device}")
+    def privacy(device: Identifier, update: RecentDelete):
+        if not update.confirm or update.minutes not in (10, 60):
+            raise Rejected(400, "CONFIRM_REQUIRED", "Confirm a 10- or 60-minute privacy window")
+        end = time.time()
+        start = end - update.minutes*60
+        for _ in range(3):
+            head, keys = day_index.privacy_candidates(device,start,end)
+            with store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM segments WHERE rowid>? AND device_id=? LIMIT 1",
+                              (head,device)).fetchone():
+                    continue
+                db.execute("INSERT INTO privacy_windows VALUES (?,?,?)", (device,start,end))
+                db.executemany("INSERT OR IGNORE INTO deleted_recordings(device_id,recording_id) VALUES (?,?)",
+                               ((device,key) for key in keys))
+                break
+        else:
+            raise Rejected(409,"UPLOAD_IN_PROGRESS","Recordings are still syncing. Retry the privacy delete shortly.")
+        day_index.forget_deleted()
+        for key in keys:
+            try:
+                purge_recording(store, device, key)
+            except Rejected:
+                continue
+        return {"matched": len(keys)}
+
+    @app.get("/api/search/{device}")
+    def search(device: Identifier, q: str = "", mine: bool = False):
+        terms = q.casefold().split()
+        if (not terms and not mine) or len(q) > 200:
+            return {"matches": []}
+        matches = []
+        with store.connect() as db:
+            rows = db.execute("""SELECT r.*,a.payload FROM recordings r
+                LEFT JOIN recording_annotations a USING(device_id,recording_id)
+                WHERE r.device_id=? AND NOT EXISTS(SELECT 1 FROM deleted_recordings d
+                WHERE d.device_id=r.device_id AND d.recording_id=r.recording_id) ORDER BY changed_at DESC""", (device,))
+            for row in rows:
+                note = json.loads(row["payload"] or "{}")
+                spans = transcript(store, row, note.get("speakers", {}), note.get("anthony_passages", ()))
+                matches.extend({**span, "recording_id": row["recording_id"]} for span in spans
+                               if (not mine or span.get("is_anthony")) and
+                               all(term in span["text"].casefold() for term in terms))
+                if len(matches) >= 100:
+                    break
+        return {"matches": matches[:100]}
+
+    @app.get("/api/recordings/{device}/{recording}/transcript")
+    def read_transcript(device: Identifier, recording: Identifier):
+        with store.connect() as db:
+            row = active_recording(db,device,recording)
+            if not row:
+                raise Rejected(404,"RECORDING_NOT_FOUND","Recording not found")
+            note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
+                              (device,recording)).fetchone()
+            pruned = db.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone()
+        annotation = json.loads(note["payload"]) if note else {"tag":"","speakers":{}}
+        day_index.ensure()
+        with day_index.connect() as db:
+            session = db.execute("SELECT seconds FROM session WHERE device=? AND recording=?",(device,recording)).fetchone()
+            bookmarks = [part["offset"]+mark/RATE for part in db.execute(
+                "SELECT marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq",(device,recording))
+                for mark in json.loads(part["marks"])]
+        return {"annotation":annotation,"spans":transcript(store,row,annotation["speakers"],annotation.get("anthony_passages", ())),
+                "recording":{"seconds":session[0] if session else 0,"bookmarks":bookmarks,
+                             "playable":bool(row["result_path"] and row["done_revision"]==row["revision"] and not pruned)}}
+
+    @app.put("/api/recordings/{device}/{recording}/annotation")
+    def annotate(device: Identifier, recording: Identifier, update: ReviewUpdate):
+        if any(not key or len(key)>60 or not name.strip() or len(name)>80 for key,name in update.speakers.items()):
+            raise Rejected(422,"INVALID_SPEAKER","Speaker labels must contain 1â€“80 characters")
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = active_recording(db,device,recording)
+            if not row:
+                raise Rejected(404,"RECORDING_NOT_FOUND","Recording not found")
+            note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
+                              (device, recording)).fetchone()
+            payload = update.model_dump(exclude_none=True)
+            if update.anthony_passages is not None:
+                spans = transcript(store, row, {})
+                if any(p["end_s"] <= p["start_s"] or sum(passage_matches(s, p) for s in spans) != 1
+                       for p in payload["anthony_passages"]):
+                    raise Rejected(409, "PASSAGE_CHANGED", "A corrected passage no longer matches the transcript")
+            elif note:
+                previous = json.loads(note["payload"])
+                if "anthony_passages" in previous:
+                    payload["anthony_passages"] = previous["anthony_passages"]
+            db.execute("""INSERT INTO recording_annotations VALUES (?,?,?) ON CONFLICT(device_id,recording_id)
+                          DO UPDATE SET payload=excluded.payload""",(device,recording,json.dumps(payload)))
+        return {"saved": True}
+
+    @app.put("/api/devices/{device}/settings")
+    def settings(device: Identifier, update: SaveSettings):
+        if update.tx_quarter_dbm not in TX_VALUES:
+            raise Rejected(422, "INVALID_TX_POWER", "Select a supported Wi-Fi TX power")
+        with store.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            previous = latest(connection, device)
+            if update.expected_revision != previous["revision"]:
+                raise Rejected(409, "SETTINGS_CHANGED", "Settings changed elsewhere. Refresh and try again.")
+            changes = update.model_dump(exclude={"expected_revision"})
+            if all(previous[key] == value for key, value in changes.items()):
+                return previous
+            revision = previous["revision"] + 1
+            connection.execute("INSERT INTO device_settings VALUES (?,?,?)",
+                               (device, revision, json.dumps(changes)))
+            return {"revision": revision, **changes}
+
+    @app.post("/api/worker")
+    def pause(update: Pause):
+        with store.connect() as connection:
+            connection.execute("UPDATE worker_control SET paused=? WHERE id=1", (update.paused,))
+        return worker_state(store, update.paused)
+
+    @app.post("/api/recordings/{device}/{recording}/rerun")
+    def rerun(device: Identifier, recording: Identifier):
+        with store.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if active_recording(connection, device, recording) is None:
+                raise Rejected(404, "RECORDING_NOT_FOUND", "Recording not found")
+            if connection.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone():
+                raise Rejected(410, "AUDIO_PRUNED", "Audio expired under the local retention policy")
+            connection.execute(
+                """UPDATE recordings SET work_epoch=work_epoch+1,done_revision=0,retry_after=0,last_error=NULL
+                   WHERE device_id=? AND recording_id=?""", (device, recording)
+            )
+        return {"queued": True}
+
+    @app.delete("/api/recordings/{device}/{recording}")
+    def delete(device: Identifier, recording: Identifier, body: ConfirmDelete):
+        if body.confirm != recording:
+            raise Rejected(400, "CONFIRM_REQUIRED", "Confirm the recording name before deleting")
+        try:
+            purge_recording(store, device, recording)
+        finally:
+            day_index.forget_deleted()
+        return {"deleted": True}
+
+    @app.get("/api/recordings/{device}/{recording}/audio")
+    @app.head("/api/recordings/{device}/{recording}/audio")
+    def audio(device: Identifier, recording: Identifier):
+        with store.connect() as connection:
+            row = active_recording(connection, device, recording)
+            if connection.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone():
+                raise Rejected(410, "AUDIO_PRUNED", "Audio expired under the local retention policy")
+        if row and row["done_revision"] == row["revision"] and row["result_path"]:
+            directory = store.root / "processed" / stable_id(device, recording)
+            artifact = store.root / row["result_path"]
+            name = read_json(artifact).get("wav_file")
+            if isinstance(name, str) and Path(name).name == name and name.endswith(".wav"):
+                path = (directory / name).resolve()
+                if path.parent == directory.resolve() and path.is_file():
+                    return FileResponse(path, media_type="audio/wav")
+        raise Rejected(404, "AUDIO_NOT_READY", "A stitched WAV is not available")
+
+    return app
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--intake-url", default="http://127.0.0.1:8765/healthz")
+    parser.add_argument("--intake-ca", type=Path)
+    args = parser.parse_args()
+    uvicorn.run(create_app(args.data_dir, args.port, args.intake_url, args.intake_ca), host="127.0.0.1", port=args.port,
+                proxy_headers=False, access_log=False)
+

@@ -1,0 +1,1051 @@
+#include <ArduinoJson.h>
+#include <driver/i2s_pdm.h>
+#include <Preferences.h>
+#include <SD.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <esp_mac.h>
+#include <esp_timer.h>
+#include <psa/crypto.h>
+
+#include <atomic>
+#include <cerrno>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <vector>
+
+#include "Upload.h"
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
+#if __has_include("Config.h")
+#include "Config.h"
+#else
+#include "Config.example.h"
+#endif
+
+#ifndef BENCH_USB_POWER
+#define BENCH_USB_POWER 0
+#endif
+#ifndef BENCH_WIFI_TX_QUARTER_DBM
+#define BENCH_WIFI_TX_QUARTER_DBM 68
+#endif
+#ifndef BENCH_USB_MIC_TEST
+#define BENCH_USB_MIC_TEST 0
+#endif
+#ifndef BENCH_USB_MIC_SECONDS
+#define BENCH_USB_MIC_SECONDS 15
+#endif
+
+namespace {
+constexpr bool usbBench = BENCH_USB_POWER != 0;
+constexpr bool usbMicTest = BENCH_USB_MIC_TEST != 0;
+constexpr uint32_t usbMicSeconds = BENCH_USB_MIC_SECONDS;
+static_assert(!usbMicTest || (usbMicSeconds > 0 && usbMicSeconds <= 120), "Invalid USB microphone take length");
+static_assert(!usbMicTest || usbBench, "USB microphone test requires USB bench power");
+static_assert(!usbBench || (Config::enableMicrophone == usbMicTest && Config::useTls && Config::hmacKey[0]),
+              "USB bench requires matching capture mode, TLS, and HMAC");
+char deviceId[18];
+bool serialDock = false;
+bool testCaptureRequested = false;
+uint32_t testCaptureStarted = 0;
+constexpr char queueDir[] = "/sd/wearable";
+constexpr unsigned sampleRate = 16000;
+constexpr size_t sampleBytes = 2;
+constexpr size_t fullBytes = sampleRate * sampleBytes * 300;
+constexpr int batteryPin = 5;
+constexpr char firmwareVersion[] = "1.2.0";
+constexpr size_t blockBytes = 512;
+constexpr unsigned maxBookmarks = 128;
+constexpr uint32_t flushIntervalMs = 5000;
+constexpr uint32_t minDockMs = 300;
+constexpr uint64_t sdReserveBytes = 256 * 1024;
+constexpr uint32_t wifiRetryMs = 15000;
+static_assert(Config::statusLedPin == 4, "Use the external D3/GPIO4 LED. GPIO21 is SD chip select.");
+
+enum class LedMode : uint8_t { idle, recording, docked, error };
+std::atomic<LedMode> ledMode{LedMode::idle};
+std::atomic<uint32_t> confirmUntilMs{0};
+std::atomic<unsigned> brightness{100};
+esp_timer_handle_t ledTimer;
+
+i2s_chan_handle_t microphone = nullptr;
+volatile uint32_t droppedSamples = 0;
+uint32_t dropBaseline = 0;
+uint32_t maxWriteUs = 0, maxSyncUs = 0;
+int undockedMv = 0;
+uint32_t undockedAt = 0;
+uint64_t undockedUtc = 0;
+bool haveUndockedSample = false;
+const char *chargeState = nullptr;
+uint32_t chargeWindow = 0;
+bool lastChargeLevel = false;
+unsigned chargeEdges = 0;
+bool chargeChanged = false;
+uint32_t radioSleepUntil = 0;
+bool settingsRegression = false;
+bool clockSynced = false;
+bool mounted = false;
+bool ready = false;
+bool captureFault = false;
+bool storageFull = false;
+bool uploadFault = false;
+bool micRunning = false;
+bool capturing = false;
+bool recordingPaused = false;
+bool docked = false;
+bool waitingToDock = false;
+bool clockRefreshedThisDock = false;
+bool stationRequested = false;
+bool wifiJoinAttempted = false;
+bool wifiWasConnected = false;
+bool statusSent = false;
+bool settingsFetched = false;
+bool batterySampled = false;
+int batteryAdcMv = 0;
+int batteryMv = 0;
+uint32_t lastStatus = 0;
+bool buttonRaw = false;
+bool buttonPressed = false;
+bool buttonLongHandled = false;
+volatile bool dockInterrupted = false;
+uint64_t bootSamples = 0;
+uint64_t nextRecording = 0;
+unsigned sequence = 0;
+unsigned bookmarkCount = 0;
+uint32_t dockActiveSince = 0;
+uint32_t buttonChangedAt = 0;
+uint32_t buttonPressedAt = 0;
+uint32_t nextSynthetic = 0;
+uint32_t lastFlush = 0;
+uint32_t lastNetworkAction = 0;
+uint32_t lastUpload = 0;
+String bootId;
+String recordingId;
+String activeBase;
+String lastTried;
+FILE *activePcm = nullptr;
+size_t activeBytes = 0;
+psa_hash_operation_t activeHash = PSA_HASH_OPERATION_INIT;
+
+struct DeviceSettings {
+  uint64_t revision = 0;
+  bool enabled = true;
+  unsigned segmentSeconds = 300;
+  unsigned tx = Config::wifiTxPowerQuarterDbm;
+  unsigned led = 100;
+  unsigned voice = 50;
+};
+DeviceSettings deviceSettings;
+size_t activeLimit = fullBytes;
+
+bool decodeSettings(JsonDocument &document, DeviceSettings &next) {
+  if (!document["revision"].is<uint64_t>() || !document["recording_enabled"].is<bool>() ||
+      !document["segment_seconds"].is<unsigned>() || !document["tx_quarter_dbm"].is<unsigned>() ||
+      !document["led_brightness"].is<unsigned>() || !document["voice_sensitivity"].is<unsigned>()) return false;
+  next = {document["revision"].as<uint64_t>(), document["recording_enabled"].as<bool>(),
+          document["segment_seconds"].as<unsigned>(), document["tx_quarter_dbm"].as<unsigned>(),
+          document["led_brightness"].as<unsigned>(), document["voice_sensitivity"].as<unsigned>()};
+  if (next.segmentSeconds < 15 || next.segmentSeconds > 300 || next.led > 100 ||
+      next.voice > 100) return false;
+  for (unsigned power : {8, 20, 28, 34, 44, 52, 60, 68, 74, 76, 78}) {
+    if (next.tx == power) return true;
+  }
+  return false;
+}
+
+void loadDeviceSettings() {
+  Preferences preferences;
+  if (!preferences.begin("wearable", true)) return;
+  JsonDocument document;
+  if (!deserializeJson(document, preferences.getString("settings")) &&
+      decodeSettings(document, deviceSettings)) brightness.store(deviceSettings.led);
+}
+
+unsigned lipoPercent(int mv) {
+  // Approximate resting 1S LiPo curve. Loaded or charging voltage can shift the estimate.
+  constexpr int voltages[] = {3300, 3500, 3700, 3800, 3900, 4000, 4100, 4200};
+  constexpr int percent[] = {0, 5, 20, 45, 65, 82, 94, 100};
+  if (mv <= voltages[0]) return 0;
+  for (unsigned i = 1; i < sizeof voltages / sizeof voltages[0]; ++i) {
+    if (mv <= voltages[i])
+      return percent[i-1] + (mv-voltages[i-1]) * (percent[i]-percent[i-1]) / (voltages[i]-voltages[i-1]);
+  }
+  return 100;
+}
+
+bool dockSignalActive() {
+  return (usbBench && serialDock) ||
+         digitalRead(Config::dockPin) == (Config::dockActiveLow ? LOW : HIGH);
+}
+
+void readBenchDockCommand() {
+  if (!usbBench) return;
+  while (Serial.available()) {
+    const int command = Serial.read();
+    if (command == 'd') serialDock = true;
+    else if (usbMicTest && command == 'r' && !docked && !dockSignalActive() && !capturing)
+      testCaptureRequested = true;
+    else if (command == 'u' && serialDock) {
+      serialDock = false;
+      if (!dockSignalActive()) dockInterrupted = true;
+    }
+  }
+}
+
+void ARDUINO_ISR_ATTR dockReleased() {
+  dockInterrupted = true;
+}
+
+void updateLed(void *) {
+  const uint32_t nowMs = millis();
+  const LedMode mode = ledMode.load();
+  uint32_t deadline = confirmUntilMs.load();
+  const int32_t remaining = deadline ? static_cast<int32_t>(deadline - nowMs) : 0;
+  if (deadline && remaining <= 0) confirmUntilMs.compare_exchange_strong(deadline, 0);
+  bool on = false;
+  if (mode == LedMode::error) on = nowMs % 250 < 125;
+  else if (remaining > 0) on = ((320 - remaining) / 80) % 2 == 0;
+  else if (mode == LedMode::docked) on = true;
+  else if (mode == LedMode::recording) on = nowMs % 1000 < 500;
+  ledcWrite(Config::statusLedPin, on ? brightness.load() * 255 / 100 : 0);
+}
+
+void refreshLedMode() {
+  if (captureFault || storageFull || uploadFault) ledMode.store(LedMode::error);
+  else if (docked) ledMode.store(LedMode::docked);
+  else ledMode.store(capturing ? LedMode::recording : LedMode::idle);
+}
+
+bool hasCaptureSpace() {
+  const uint64_t total = SD.totalBytes();
+  const uint64_t used = SD.usedBytes();
+  return total >= used && total - used >= sdReserveBytes;
+}
+
+void checkCaptureSpace() {
+  const bool low = !hasCaptureSpace();
+  if (low && !storageFull) Serial.println("SD space low. Recording paused; queued files retained.");
+  storageFull = low;
+}
+
+bool isHexId(const char *id) {
+  if (!id[0] || strlen(id) > 64 || !isalnum(static_cast<unsigned char>(id[0]))) return false;
+  for (const char *at = id; *at; ++at) {
+    if (!isalnum(static_cast<unsigned char>(*at)) && *at != '-' && *at != '_' && *at != '.') return false;
+  }
+  return true;
+}
+
+bool syncedClock() {
+  return clockSynced && time(nullptr) >= 1767225600;
+}
+
+bool syncFile(FILE *file) {
+  const int64_t start = esp_timer_get_time();
+  const bool ok = fflush(file) == 0 && fsync(fileno(file)) == 0;
+  const uint32_t elapsed = esp_timer_get_time() - start;
+  if (elapsed > maxSyncUs) maxSyncUs = elapsed;
+  return ok;
+}
+
+bool IRAM_ATTR microphoneOverflow(i2s_chan_handle_t, i2s_event_data_t *event, void *) {
+  droppedSamples = droppedSamples + event->size / sampleBytes;
+  return false;
+}
+
+void stopMicrophone() {
+  if (!microphone) return;
+  i2s_channel_disable(microphone);
+  i2s_del_channel(microphone);
+  microphone = nullptr;
+}
+
+bool startMicrophone() {
+  i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+  channel.dma_frame_num = 480;
+  channel.dma_desc_num = 34;
+  if (i2s_new_channel(&channel, nullptr, &microphone) != ESP_OK) return false;
+  i2s_pdm_rx_config_t config{};
+  config.clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(sampleRate);
+  config.slot_cfg = I2S_PDM_RX_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
+  config.gpio_cfg.clk = GPIO_NUM_42;
+  config.gpio_cfg.din = GPIO_NUM_41;
+  i2s_event_callbacks_t callbacks{};
+  callbacks.on_recv_q_ovf = microphoneOverflow;
+  if (i2s_channel_init_pdm_rx_mode(microphone, &config) == ESP_OK &&
+      i2s_channel_register_event_callback(microphone, &callbacks, nullptr) == ESP_OK &&
+      i2s_channel_enable(microphone) == ESP_OK) return true;
+  stopMicrophone();
+  return false;
+}
+
+bool exists(const String &path) {
+  struct stat info;
+  return stat(path.c_str(), &info) == 0;
+}
+
+bool discard(const String &path) {
+  return unlink(path.c_str()) == 0 || errno == ENOENT;
+}
+
+bool commitJson(const String &path, JsonDocument &doc) {
+  String temporary = path + ".tmp";
+  FILE *file = fopen(temporary.c_str(), "wb");
+  if (!file) return false;
+  String json;
+  const size_t serialized = serializeJson(doc, json);
+  const bool written = serialized && fwrite(json.c_str(), 1, serialized, file) == serialized && syncFile(file);
+  const bool closed = fclose(file) == 0;
+  return written && closed && rename(temporary.c_str(), path.c_str()) == 0;
+}
+
+bool readJson(const String &path, String &raw, JsonDocument &doc) {
+  struct stat info;
+  if (stat(path.c_str(), &info) || info.st_size < 1 || info.st_size > 8192) return false;
+  FILE *file = fopen(path.c_str(), "rb");
+  if (!file) return false;
+  raw = "";
+  raw.reserve(info.st_size);
+  char buffer[256];
+  for (size_t remaining = info.st_size; remaining; ) {
+    size_t count = fread(buffer, 1, min(remaining, sizeof buffer), file);
+    if (!count) break;
+    raw.concat(buffer, count);
+    remaining -= count;
+  }
+  fclose(file);
+  return raw.length() == static_cast<size_t>(info.st_size) && !deserializeJson(doc, raw);
+}
+
+std::vector<String> filesWithSuffix(const char *suffix) {
+  std::vector<String> paths;
+  DIR *directory = opendir(queueDir);
+  if (!directory) return paths;
+  const size_t suffixLength = strlen(suffix);
+  while (auto *entry = readdir(directory)) {
+    String name(entry->d_name);
+    if ((name.startsWith("sim-") || name.startsWith("mic-")) && name.endsWith(suffix)) {
+      paths.emplace_back(String(queueDir) + "/" + name.substring(0, name.length() - suffixLength));
+    }
+  }
+  closedir(directory);
+  return paths;
+}
+
+bool clearAcknowledged(const String &base) {
+  // The ack marker remains if cleanup is interrupted. It never enters the upload scan.
+  return discard(base + ".open") && discard(base + ".marks") &&
+         discard(base + ".pcm") && discard(base + ".acked");
+}
+
+bool finalizeSegment(const String &base, size_t bytes, const String &digest, int64_t lost = -1) {
+  String raw;
+  JsonDocument meta;
+  if (!readJson(base + ".open", raw, meta) || digest.length() != 64) return false;
+  meta["sha256"] = digest;
+  const size_t target = meta["_target_bytes"] | fullBytes;
+  if (target > fullBytes || bytes > target) return false;
+  meta.remove("_target_bytes");
+  if (lost >= 0) meta["dropped_samples"] = lost;
+  meta["complete"] = bytes == target;
+  JsonArray bookmarks = meta["bookmarks"].to<JsonArray>();
+  FILE *marks = fopen((base + ".marks").c_str(), "rb");
+  if (marks) {
+    uint32_t offset = 0;
+    while (bookmarks.size() < maxBookmarks && fread(&offset, sizeof offset, 1, marks) == 1) {
+      if (offset < bytes / sampleBytes) bookmarks.add(offset);
+    }
+    const bool valid = !ferror(marks);
+    fclose(marks);
+    if (!valid) return false;
+  } else if (errno != ENOENT) {
+    return false;
+  }
+  if (!commitJson(base + ".json", meta)) return false;
+  // A surviving .open is safe: recovery recognizes the already-published .json.
+  discard(base + ".open");
+  discard(base + ".marks");
+  return true;
+}
+
+String digestHex(const uint8_t (&digest)[32]) {
+  char hex[65];
+  for (unsigned i = 0; i < sizeof digest; ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+  return String(hex);
+}
+
+bool recoverSegment(const String &base) {
+  if (exists(base + ".acked")) return clearAcknowledged(base);
+  if (exists(base + ".json")) return discard(base + ".open") && discard(base + ".marks");
+  String path = base + ".pcm";
+  FILE *file = fopen(path.c_str(), "r+b");
+  if (!file) return errno == ENOENT && discard(base + ".open") && discard(base + ".marks");
+  struct stat info;
+  bool good = fstat(fileno(file), &info) == 0 && info.st_size >= 0 && info.st_size <= fullBytes;
+  const size_t bytes = good ? info.st_size & ~static_cast<size_t>(1) : 0;
+  if (good && bytes != static_cast<size_t>(info.st_size)) {
+    good = ftruncate(fileno(file), bytes) == 0 && syncFile(file);
+  }
+  psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
+  good = good && psa_hash_setup(&hash, PSA_ALG_SHA_256) == PSA_SUCCESS;
+  static uint8_t buffer[2048];
+  uint8_t digest[32];
+  for (size_t remaining = bytes; good && remaining; ) {
+    const size_t chunk = min(remaining, sizeof buffer);
+    good = fread(buffer, 1, chunk, file) == chunk && psa_hash_update(&hash, buffer, chunk) == PSA_SUCCESS;
+    remaining -= chunk;
+    delay(0);
+  }
+  size_t digestLength;
+  good = good && psa_hash_finish(&hash, digest, sizeof digest, &digestLength) == PSA_SUCCESS &&
+         digestLength == sizeof digest;
+  psa_hash_abort(&hash);
+  const bool closed = fclose(file) == 0;
+  if (!good || !closed) return false;
+  if (!bytes) return discard(path) && discard(base + ".open") && discard(base + ".marks");
+  return finalizeSegment(base, bytes, digestHex(digest));
+}
+
+bool newBootId() {
+  Preferences preferences;
+  if (!preferences.begin("wearable", false)) return false;
+  uint64_t serial = preferences.getULong64("boot", 0);
+  const bool saved = serial != UINT64_MAX && preferences.putULong64("boot", ++serial) == sizeof serial;
+  preferences.end();
+  char id[40];
+  snprintf(id, sizeof id, "%012llx-%016llx",
+           static_cast<unsigned long long>(ESP.getEfuseMac()), static_cast<unsigned long long>(serial));
+  bootId = id;
+  return saved;
+}
+
+bool openSegment() {
+  activeBase = String(queueDir) + "/" + recordingId + "-" + String(sequence);
+  if (exists(activeBase + ".open") || exists(activeBase + ".pcm") ||
+      exists(activeBase + ".json") || exists(activeBase + ".acked")) return false;
+  JsonDocument meta;
+  meta["device_id"] = usbBench ? deviceId : Config::deviceId;
+  meta["recording_id"] = recordingId;
+  meta["segment_seq"] = sequence;
+  meta["boot_id"] = bootId;
+  meta["format"]["sample_rate"] = sampleRate;
+  meta["format"]["bits"] = 16;
+  meta["format"]["channels"] = 1;
+  if (syncedClock()) {
+    time_t now = time(nullptr);
+    struct tm utc;
+    char stamp[25];
+    gmtime_r(&now, &utc);
+    strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%SZ", &utc);
+    meta["start_time"] = String(stamp);
+    meta["time_confidence"] = "synced";
+  } else {
+    meta["start_time"] = nullptr;
+    meta["time_confidence"] = "uncertain";
+  }
+  meta["monotonic_sample_offset"] = bootSamples;
+  if (haveUndockedSample && undockedMv >= 2500 && undockedMv <= 4500) meta["battery_mv"] = undockedMv;
+  activeLimit = deviceSettings.segmentSeconds * sampleRate * sampleBytes;
+  if (deviceSettings.revision) meta["settings_revision"] = deviceSettings.revision;
+  meta["_target_bytes"] = activeLimit;
+  if (!commitJson(activeBase + ".open", meta)) return false;
+  activePcm = fopen((activeBase + ".pcm").c_str(), "wb");
+  if (!activePcm) return false;
+  activeHash = psa_hash_operation_init();
+  if (psa_hash_setup(&activeHash, PSA_ALG_SHA_256) != PSA_SUCCESS) {
+    psa_hash_abort(&activeHash);
+    fclose(activePcm);
+    activePcm = nullptr;
+    return false;
+  }
+  activeBytes = 0;
+  bookmarkCount = 0;
+  lastFlush = millis();
+  return true;
+}
+
+bool closeSegment() {
+  if (!activePcm) return true;
+  const bool synced = syncFile(activePcm);
+  const bool closed = fclose(activePcm) == 0;
+  activePcm = nullptr;
+  uint8_t digest[32];
+  size_t digestLength;
+  const bool hashed = psa_hash_finish(&activeHash, digest, sizeof digest, &digestLength) == PSA_SUCCESS &&
+                      digestLength == sizeof digest;
+  psa_hash_abort(&activeHash);
+  if (!synced || !closed || !hashed) return false;
+  if (!activeBytes) return recoverSegment(activeBase);
+  const uint32_t totalLost = droppedSamples;
+  const uint32_t lost = totalLost - dropBaseline;
+  dropBaseline = totalLost;
+  Serial.printf("Capture dropped=%lu max_fwrite_us=%lu max_fsync_us=%lu\n",
+                (unsigned long)lost, (unsigned long)maxWriteUs, (unsigned long)maxSyncUs);
+  return finalizeSegment(activeBase, activeBytes, digestHex(digest), lost);
+}
+
+void stopCapture() {
+  capturing = false;
+  if (micRunning) {
+    stopMicrophone();
+    micRunning = false;
+  }
+  if (!closeSegment()) captureFault = true;
+}
+
+void stopAfterWriteError() {
+  // Keep .open and the bytes that reached the card for startup recovery. The
+  // in-memory digest no longer reliably describes the file after a write error.
+  captureFault = true;
+  capturing = false;
+  if (micRunning) {
+    stopMicrophone();
+    micRunning = false;
+  }
+  if (activePcm) {
+    fclose(activePcm);
+    activePcm = nullptr;
+    psa_hash_abort(&activeHash);
+  }
+  Serial.println("Capture error. Keep the card inserted and restart for recovery.");
+}
+
+void startCapture() {
+  if (captureFault || !deviceSettings.enabled) return;
+  checkCaptureSpace();
+  if (storageFull) return;
+  recordingId = String(Config::enableMicrophone ? "mic-" : "sim-") + bootId + "-" + String(++nextRecording);
+  sequence = 0;
+  nextSynthetic = millis();
+  if (Config::enableMicrophone) {
+    droppedSamples = 0;
+    dropBaseline = 0;
+    micRunning = startMicrophone();
+    if (!micRunning) {
+      captureFault = true;
+      Serial.println("Could not start PDM microphone.");
+      return;
+    }
+  }
+  capturing = true;
+  if (usbBench) Serial.printf("Recording %s: %s\n", usbMicTest ? "microphone test" : "synthetic PCM",
+                             recordingId.c_str());
+}
+
+void captureBookmark() {
+  if (!activePcm || !activeBytes || bookmarkCount >= maxBookmarks) return;
+  FILE *file = fopen((activeBase + ".marks").c_str(), "ab");
+  if (file) {
+    const uint32_t offset = activeBytes / sampleBytes - 1;
+    const bool written = fwrite(&offset, sizeof offset, 1, file) == 1 && syncFile(file);
+    const bool closed = fclose(file) == 0;
+    if (written && closed) {
+      ++bookmarkCount;
+      confirmUntilMs.store(millis() + 160);
+      return;
+    }
+  }
+  stopAfterWriteError();
+}
+
+void handleButton() {
+  if (Config::bookmarkPin < 0) return;
+  const uint32_t now = millis();
+  const bool pressed = digitalRead(Config::bookmarkPin) == LOW;
+  if (pressed != buttonRaw) {
+    buttonRaw = pressed;
+    buttonChangedAt = now;
+  }
+  if (buttonPressed != buttonRaw && now - buttonChangedAt >= 30) {
+    buttonPressed = buttonRaw;
+    if (buttonPressed) {
+      buttonPressedAt = buttonChangedAt;
+      buttonLongHandled = false;
+    } else if (!buttonLongHandled && capturing) {
+      captureBookmark();
+    }
+  }
+  if (buttonPressed && buttonRaw && !buttonLongHandled && now - buttonPressedAt >= 2000) {
+    buttonLongHandled = true;
+    recordingPaused = !recordingPaused;
+    if (recordingPaused) stopCapture();
+    else startCapture();
+    if (!captureFault && !storageFull) confirmUntilMs.store(millis() + 320);
+    Serial.println(recordingPaused ? "Recording paused by button." : "Recording enabled by button.");
+  }
+}
+
+void captureBlock() {
+  if (!activePcm && !openSegment()) {
+    stopAfterWriteError();
+    return;
+  }
+  static uint8_t data[8192];
+  const size_t capacity = min(micRunning ? sizeof data : blockBytes, activeLimit - activeBytes);
+  size_t count;
+  if (micRunning) {
+    count = 0;
+    i2s_channel_read(microphone, data, capacity, &count, 300);
+    if (count > capacity || count % sampleBytes) {
+      stopAfterWriteError();
+      return;
+    }
+  } else {
+    if (static_cast<int32_t>(millis() - nextSynthetic) < 0) return;
+    nextSynthetic = millis() + capacity * 1000 / (sampleRate * sampleBytes);
+    count = capacity;
+    for (size_t sample = 0; sample < count / sampleBytes; ++sample) {
+      const uint16_t value = (bootSamples + sample) % 40 < 20 ? 450 : static_cast<uint16_t>(-450);
+      data[sample * 2] = value & 0xff;
+      data[sample * 2 + 1] = value >> 8;
+    }
+  }
+  if (!count) {
+    static uint32_t lastReadFailure = 0;
+    if (millis() - lastReadFailure >= 1000) {
+      Serial.println("No PCM read from microphone.");
+      lastReadFailure = millis();
+    }
+    return;
+  }
+  const int64_t writeStart = esp_timer_get_time();
+  const size_t written = fwrite(data, 1, count, activePcm);
+  const uint32_t elapsed = esp_timer_get_time() - writeStart;
+  if (elapsed > maxWriteUs) maxWriteUs = elapsed;
+  if (written != count || psa_hash_update(&activeHash, data, count) != PSA_SUCCESS) {
+    stopAfterWriteError();
+    return;
+  }
+  activeBytes += count;
+  bootSamples += count / sampleBytes;
+  if (millis() - lastFlush >= flushIntervalMs) {
+    if (!syncFile(activePcm)) {
+      stopAfterWriteError();
+      return;
+    }
+    lastFlush = millis();
+    checkCaptureSpace();
+    if (storageFull) {
+      stopCapture();
+      return;
+    }
+  }
+  if (activeBytes == activeLimit) {
+    if (!closeSegment()) {
+      stopAfterWriteError();
+      return;
+    }
+    ++sequence;
+  }
+}
+
+bool uploadBefore(const String &a, const String &b) {
+  if (!b.length()) return a.length();
+  const int aa = a.lastIndexOf('-'), bb = b.lastIndexOf('-');
+  const String first = a.substring(0, aa), second = b.substring(0, bb);
+  if (first != second) return first < second;
+  return a.substring(aa + 1).toInt() < b.substring(bb + 1).toInt();
+}
+
+bool nextUploadPath(String &result, unsigned *queued = nullptr) {
+  DIR *directory = opendir(queueDir);
+  if (!directory) return false;
+  String first, next;
+  while (true) {
+    errno = 0;
+    const auto *entry = readdir(directory);
+    if (!entry) break;
+    String name(entry->d_name);
+    if (!(name.startsWith("sim-") || name.startsWith("mic-")) || !name.endsWith(".json")) continue;
+    if (queued) ++*queued;
+    String path = String(queueDir) + "/" + name.substring(0, name.length() - 5);
+    if (uploadBefore(path, first)) first = path;
+    if ((!lastTried.length() || uploadBefore(lastTried, path)) && uploadBefore(path, next)) next = path;
+  }
+  const bool scanned = errno == 0;
+  closedir(directory);
+  result = next.length() ? next : first;
+  return scanned;
+}
+
+bool sendNext() {
+  String base;
+  if (!nextUploadPath(base)) {
+    Serial.println("Could not read the SD upload queue.");
+    return false;
+  }
+  if (!base.length()) return true;
+  lastTried = base;
+  // Recording provenance lives in the persisted filename and sidecar ID.
+  // A later synthetic configuration must never send previous microphone data in plaintext.
+  if (base.startsWith(String(queueDir) + "/mic-") &&
+      ((usbBench && !usbMicTest) || !Config::useTls || !Config::hmacKey[0])) {
+    Serial.println("Microphone segment retained. TLS and signing are required.");
+    return false;
+  }
+  JsonDocument meta;
+  String sidecar;
+  struct stat info;
+  if (!readJson(base + ".json", sidecar, meta) ||
+      meta["device_id"] != (usbBench ? deviceId : Config::deviceId) || !meta["sha256"].is<const char *>() ||
+      stat((base + ".pcm").c_str(), &info) != 0 || info.st_size <= 0 || info.st_size > fullBytes) {
+    Serial.println("Queue entry could not be read. Files retained.");
+    return false;
+  }
+  const String expected = String(queueDir) + "/" + meta["recording_id"].as<String>() + "-" +
+                          String(meta["segment_seq"].as<unsigned>());
+  if (base != expected || !uploadSegment(base, sidecar, meta, info.st_size) || !dockPresent()) return false;
+  if (rename((base + ".json").c_str(), (base + ".acked").c_str()) != 0) return false;
+  const bool cleared = clearAcknowledged(base);
+  if (storageFull) checkCaptureSpace();
+  return cleared;
+}
+
+int sampleAdc() {
+  analogSetPinAttenuation(batteryPin, ADC_11db);
+  int total = 0;
+  for (unsigned i = 0; i < 8; ++i) total += analogReadMilliVolts(batteryPin);
+  return (total + 4) / 8;
+}
+
+void tickCharge() {
+  if (usbBench || Config::chgPin < 0) return;
+  const bool active = digitalRead(Config::chgPin) == (Config::chgActiveLow ? LOW : HIGH);
+  if (active != lastChargeLevel) ++chargeEdges;
+  lastChargeLevel = active;
+  if (millis() - chargeWindow < 2000) return;
+  const char *next = chargeEdges >= 3 ? "fault" : active ? "charging" : "done";
+  if (!chargeState || strcmp(next, chargeState)) {
+    chargeState = next;
+    chargeChanged = true;
+  }
+  chargeWindow = millis();
+  chargeEdges = 0;
+}
+
+bool sendDeviceStatus() {
+  if (!usbBench && !batterySampled) {
+    batteryAdcMv = sampleAdc();
+    batteryMv = batteryAdcMv * 2;
+    batterySampled = true;
+  }
+  JsonDocument report, response;
+  report["device_id"] = usbBench ? deviceId : Config::deviceId;
+  report["boot_id"] = bootId;
+  report["firmware_version"] = firmwareVersion;
+  report["battery_adc_mv"] = batteryAdcMv;
+  if (usbBench) {
+    report["bench"] = true;
+    report["battery_adc_mv"] = nullptr;
+  }
+  report["battery_mv"] = nullptr;
+  report["battery_pct"] = nullptr;
+  if (batteryMv >= 2500 && batteryMv <= 4500) {
+    report["battery_mv"] = batteryMv;
+  }
+  if (haveUndockedSample && undockedMv >= 2500 && undockedMv <= 4500) {
+    report["undocked_battery_mv"] = undockedMv;
+    report["undocked_battery_boot_ms"] = undockedAt;
+    report["undocked_battery_at_ms"] = nullptr;
+    if (undockedUtc) report["undocked_battery_at_ms"] = undockedUtc;
+    report["battery_pct"] = lipoPercent(undockedMv);
+  }
+  report["docked"] = true;
+  report["under_charge"] = !usbBench;
+  report["charge_state"] = usbBench ? "bench" : chargeState;
+  report["charging"] = nullptr;
+  if (chargeState) report["charging"] = !strcmp(chargeState, "charging");
+  const uint64_t total = mounted ? SD.totalBytes() : 0, used = mounted ? SD.usedBytes() : 0;
+  report["sd_free_bytes"] = nullptr;
+  if (total && total >= used) report["sd_free_bytes"] = total - used;
+  String candidate;
+  unsigned queued = 0;
+  report["queue_count"] = nullptr;
+  if (mounted && nextUploadPath(candidate, &queued)) report["queue_count"] = queued;
+  report["recording_enabled"] = deviceSettings.enabled && !recordingPaused;
+  report["recording_active"] = capturing;
+  report["rssi_dbm"] = nullptr;
+  const int rssi = WiFi.RSSI();
+  if (rssi >= -127 && rssi < 0) report["rssi_dbm"] = rssi;
+  report["applied_revision"] = deviceSettings.revision;
+  JsonObject effective = report["applied_config"].to<JsonObject>();
+  effective["recording_enabled"] = deviceSettings.enabled;
+  effective["segment_seconds"] = deviceSettings.segmentSeconds;
+  effective["tx_quarter_dbm"] = deviceSettings.tx;
+  effective["led_brightness"] = deviceSettings.led;
+  effective["voice_sensitivity"] = deviceSettings.voice;
+  report["last_error"] = lastUploadError();
+  if (settingsRegression) report["last_error"] = "SETTINGS_REVISION_REGRESSED";
+  if (!mounted) report["last_error"] = "SD_UNAVAILABLE";
+  else if (captureFault) report["last_error"] = "SD_CAPTURE_FAILED";
+  else if (storageFull) report["last_error"] = "SD_SPACE_LOW";
+  lastStatus = millis();
+  const bool ok = deviceControl("/v1/device/status", report, response);
+  Serial.printf("Status stack watermark=%lu min_heap=%lu\n",
+                (unsigned long)uxTaskGetStackHighWaterMark(nullptr), (unsigned long)ESP.getMinFreeHeap());
+  return ok;
+}
+
+bool fetchDeviceSettings() {
+  JsonDocument request, response;
+  request["device_id"] = usbBench ? deviceId : Config::deviceId;
+  request["boot_id"] = bootId;
+  if (!deviceControl("/v1/device/settings", request, response)) return false;
+  DeviceSettings next;
+  if (!decodeSettings(response, next)) return false;
+  settingsRegression = next.revision < deviceSettings.revision;
+  if (settingsRegression) {
+    Serial.println("Settings revision regressed. Keeping persisted settings.");
+    return false;
+  }
+  if (next.revision == deviceSettings.revision) return true;
+  String saved;
+  serializeJson(response, saved);
+  Preferences preferences;
+  if (!preferences.begin("wearable", false)) return false;
+  const bool stored = preferences.putString("settings", saved) == saved.length();
+  preferences.end();
+  if (!stored) return false;
+  if (next.enabled != deviceSettings.enabled) recordingPaused = false;
+  deviceSettings = next;
+  brightness.store(next.led);
+  return true;
+}
+
+void dockTick() {
+  if (!dockPresent() || !Config::serverHost[0] || !Config::wifiSsid[0]) return;
+  const uint32_t now = millis();
+  if (radioSleepUntil && (chargeChanged || static_cast<int32_t>(now - radioSleepUntil) >= 0)) {
+    radioSleepUntil = 0;
+    lastNetworkAction = now - wifiRetryMs;
+    statusSent = settingsFetched = batterySampled = false;
+    clockRefreshedThisDock = false;
+  }
+  if (radioSleepUntil) return;
+  if (!stationRequested) {
+    if (now - lastNetworkAction < wifiRetryMs) return;
+    stationRequested = WiFi.mode(WIFI_STA);
+    uploadFault = !stationRequested;
+    lastNetworkAction = now;
+    return;
+  }
+  if (!WiFi.STA.started()) {
+    if (now - lastNetworkAction >= wifiRetryMs) {
+      uploadFault = true;
+      WiFi.mode(WIFI_OFF);
+      stationRequested = false;
+      wifiJoinAttempted = false;
+    }
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    if (!wifiJoinAttempted || now - lastNetworkAction >= wifiRetryMs) {
+      if (wifiJoinAttempted) uploadFault = true;
+      wifiJoinAttempted = true;
+      lastNetworkAction = now;
+      WiFi.setAutoReconnect(false);
+      const unsigned txPower = usbBench ? BENCH_WIFI_TX_QUARTER_DBM : deviceSettings.tx;
+      if (!WiFi.setTxPower(static_cast<wifi_power_t>(txPower))) {
+        uploadFault = true;
+        Serial.println("Could not set Wi-Fi TX power; Wi-Fi join deferred.");
+        return;
+      }
+      Serial.printf("Wi-Fi TX limit %.2f dBm (driver reports %.2f dBm)\n",
+                    txPower / 4.0, static_cast<int>(WiFi.getTxPower()) / 4.0);
+      if (usbBench) Serial.printf("Wi-Fi join: connected=no status=%d\n", WiFi.status());
+      if (!dockPresent()) return;
+      WiFi.begin(Config::wifiSsid, Config::wifiPassword);
+    }
+    wifiWasConnected = false;
+    return;
+  }
+  if (!wifiWasConnected) {
+    wifiWasConnected = true;
+    uploadFault = false;
+  }
+  if (now - lastUpload >= 3000) {
+    if (Config::useTls && !clockRefreshedThisDock) {
+      clockRefreshedThisDock = syncPinnedClock();
+      if (clockRefreshedThisDock) clockSynced = true;
+      uploadFault = !clockRefreshedThisDock;
+      if (uploadFault && dockPresent()) Serial.println("Pinned clock sync failed; uploads deferred.");
+    } else if (Config::useTls && (!statusSent || now - lastStatus >= 15000)) {
+      // A status outage does not block PCM uploads.
+      uploadFault = !sendDeviceStatus();
+      statusSent = true;
+      if (!uploadFault) chargeChanged = false;
+    } else {
+      String queued;
+      if (!mounted || !nextUploadPath(queued)) {
+        uploadFault = true;
+      } else if (queued.length()) {
+        uploadFault = !sendNext();
+      } else if (Config::useTls && !settingsFetched) {
+        settingsFetched = fetchDeviceSettings();
+        uploadFault = !settingsFetched;
+        if (settingsFetched) uploadFault = !sendDeviceStatus();
+      } else if (!uploadFault) {
+        WiFi.mode(WIFI_OFF);
+        stationRequested = wifiJoinAttempted = wifiWasConnected = false;
+        radioSleepUntil = millis() + 5 * 60 * 1000;
+      }
+    }
+    lastUpload = millis();
+  }
+}
+}  // namespace
+
+bool dockPresent() {
+  readBenchDockCommand();
+  return !dockInterrupted && dockSignalActive();
+}
+
+void setup() {
+  Serial.begin(115200);
+  if (usbBench) {
+    const uint32_t started = millis();
+    while (!Serial && millis() - started < 2000) delay(20);
+    if (usbMicTest)
+      Serial.printf("BENCH MODE - USB microphone test. Idle at boot. Send r to record %lu seconds.\n",
+                    (unsigned long)usbMicSeconds);
+    else
+      Serial.println("BENCH MODE - USB power, synthetic PCM only. Send d to dock or u to release serial dock.");
+    uint8_t mac[6] = {};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK ||
+        !(mac[0] || mac[1] || mac[2] || mac[3] || mac[4] || mac[5])) {
+      Serial.println("Could not read Wi-Fi STA MAC.");
+      return;
+    }
+    snprintf(deviceId, sizeof deviceId, "xiao-%02x%02x%02x%02x%02x%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    if (strcmp(deviceId, Config::deviceId)) {
+      Serial.printf("Board ID %s does not match this bench provisioning.\n", deviceId);
+      return;
+    }
+    Serial.printf("Device: %s\n", deviceId);
+  }
+  ledcAttach(Config::statusLedPin, 5000, 8);
+  const esp_timer_create_args_t timerArgs{.callback = updateLed, .name = "status-led"};
+  if (esp_timer_create(&timerArgs, &ledTimer) == ESP_OK) esp_timer_start_periodic(ledTimer, 20000);
+  ledMode.store(LedMode::error);
+  pinMode(Config::dockPin, Config::dockActiveLow ? INPUT_PULLUP : INPUT_PULLDOWN);
+  if (!usbBench && Config::chgPin >= 0) pinMode(Config::chgPin, Config::chgActiveLow ? INPUT_PULLUP : INPUT_PULLDOWN);
+  attachInterrupt(digitalPinToInterrupt(Config::dockPin), dockReleased, Config::dockActiveLow ? RISING : FALLING);
+  if (Config::bookmarkPin >= 0) pinMode(Config::bookmarkPin, INPUT_PULLUP);
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_OFF);
+  setCpuFrequencyMhz(80);
+  if (!isHexId(Config::deviceId) || !validSecurityConfig()) {
+    Serial.println("Invalid device ID or security configuration. Capture and upload disabled.");
+    return;
+  }
+  if (psa_crypto_init() != PSA_SUCCESS) {
+    Serial.println("Could not initialize cryptography.");
+    return;
+  }
+  SPI.begin(7, 8, 9, 21);
+  mounted = SD.begin(21, SPI, 10000000, "/sd") && SD.cardType() != CARD_NONE &&
+            (mkdir(queueDir, 0755) == 0 || errno == EEXIST);
+  if (!mounted) {
+    captureFault = true;
+    Serial.println("No usable microSD card.");
+  }
+  if (!newBootId()) {
+    Serial.println("Could not reserve a boot identity.");
+    return;
+  }
+  loadDeviceSettings();
+  if (mounted) {
+    for (const String &base : filesWithSuffix(".acked")) clearAcknowledged(base);
+    for (const String &base : filesWithSuffix(".open")) {
+      if (!recoverSegment(base)) Serial.println("Unfinished segment retained for recovery.");
+    }
+  }
+  ready = true;
+  refreshLedMode();
+  Serial.println(Config::enableMicrophone ? "Ready. Microphone mode." : "Ready. Synthetic PCM mode.");
+}
+
+void loop() {
+  if (!ready) {
+    delay(200);
+    return;
+  }
+  readBenchDockCommand();
+  const bool signal = dockSignalActive();
+  if (docked && (!signal || dockInterrupted)) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    docked = false;
+    radioSleepUntil = 0;
+    setCpuFrequencyMhz(80);
+    waitingToDock = false;
+    stationRequested = false;
+    wifiJoinAttempted = false;
+    wifiWasConnected = false;
+    uploadFault = false;
+    if (storageFull) checkCaptureSpace();
+    Serial.println("Undocked.");
+  }
+  if (signal && !docked) {
+    if (!waitingToDock || dockInterrupted) {
+      dockInterrupted = false;
+      waitingToDock = true;
+      dockActiveSince = millis();
+    }
+    if (millis() - dockActiveSince >= minDockMs && dockPresent()) {
+      stopCapture();
+      setCpuFrequencyMhz(160);
+      docked = true;
+      chargeState = nullptr;
+      chargeWindow = millis();
+      chargeEdges = 0;
+      chargeChanged = false;
+      clockRefreshedThisDock = false;
+      statusSent = settingsFetched = batterySampled = false;
+      batteryAdcMv = batteryMv = 0;
+      lastNetworkAction = millis() - wifiRetryMs;
+      lastUpload = millis() - 3000;
+      Serial.println("Docked.");
+    }
+  } else if (!signal) {
+    waitingToDock = false;
+  }
+  refreshLedMode();
+  if (docked) {
+    tickCharge();
+    if (chargeChanged && !radioSleepUntil) statusSent = false;
+    buttonRaw = buttonPressed = buttonLongHandled = false;
+    dockTick();
+  } else {
+    if (!usbBench && !signal && (!haveUndockedSample || millis() - undockedAt >= 60000)) {
+      undockedMv = sampleAdc() * 2;
+      undockedAt = millis();
+      undockedUtc = syncedClock() ? static_cast<uint64_t>(time(nullptr)) * 1000 : 0;
+      haveUndockedSample = true;
+    }
+    if (usbMicTest) {
+      if (testCaptureRequested) {
+        testCaptureRequested = false;
+        if (!signal && !capturing) {
+          startCapture();
+          testCaptureStarted = millis();
+        }
+      }
+      if (capturing && millis() - testCaptureStarted >= usbMicSeconds * 1000) {
+        stopCapture();
+        Serial.println("Microphone test ended. Capture is idle.");
+      }
+    } else {
+      if (!signal) handleButton();
+      if (!capturing && !signal && !captureFault && !storageFull && !recordingPaused && deviceSettings.enabled)
+        startCapture();
+    }
+    if (capturing) captureBlock();
+  }
+  refreshLedMode();
+  delay(capturing ? 1 : 25);
+}
+

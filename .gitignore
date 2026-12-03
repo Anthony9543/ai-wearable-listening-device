@@ -1,0 +1,40 @@
+# Local state, generated firmware, credentials, models, and bench artifacts.
+/work/wearable-private/
+/work/wearable-data/
+/work/model/
+/work/.venv/
+/work/*
+
+# Reviewed source helpers used by the live Windows bench setup.
+!/work/bench-intake.py
+!/work/start-wearable-intake.ps1
+!/work/board-a-serial.ps1
+!/work/list-enrollment-takes.py
+!/work/tune-confirmed-speaker.py
+
+**/Config.h
+.venv/
+__pycache__/
+*.py[cod]
+*.wav
+*.pcm
+*.npy
+*.npz
+*.onnx
+*.pem
+*.key
+*.pfx
+*.p12
+*hmac-keys.json
+test-keys.json
+.env
+.env.*
+!.env.example
+*.sqlite3*
+*.log
+*.zip
+
+# Local dashboard captures and dated hardware notes may contain device details.
+/outputs/Dashboard-Polish*-Screenshots/
+/outputs/Wearable-*.png
+/outputs/USB-BENCH.md

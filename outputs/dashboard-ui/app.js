@@ -462,10 +462,14 @@ async function pollStatus() {
     const response=await api('/api/status'+(device?'?device='+encodeURIComponent(device):''));
     if(current!==statusRequest || device!==selected) return;
     const old=strip?strip.last_upload:getDevice()?.last_upload;
+    const oldReview=strip?.review_version;
     strip=response;renderWorker(strip.worker);renderStatus();
     if(old!==response.last_upload){
       for(const key of dayCache.keys()) if(key.startsWith(device+'/'))dayCache.delete(key);
       if(viewName()==='home'&&byId('day-picker'))await refresh();
+    } else if(oldReview!==response.review_version){
+      for(const key of dayCache.keys()) if(key.startsWith(device+'/'))dayCache.delete(key);
+      if(viewName()==='home'&&byId('day-picker'))await renderDay();
     }
   } catch {
     if(current===statusRequest){
@@ -554,7 +558,14 @@ async function renderDay() {
     const summary=day?.summary??{people:[],topics:[]};
     const summaryMount=byId('day-summary');
     if(summaryMount)summaryMount.innerHTML='<dl><dt>Speakers</dt><dd>'+escape(summary.people.join(', ')||'No speaker labels')+
-      '</dd><dt>Topics</dt><dd>'+escape(summary.topics.join(', ')||'No transcribed topics')+'</dd></dl>';
+      '</dd><dt>Topics</dt><dd>'+escape(summary.topics.join(', ')||'No transcribed topics')+'</dd></dl>'+
+      (summary.reviews?.length?'<h3>After-dock review</h3>'+summary.reviews.map(review=>
+        '<section><p>'+escape(review.summary)+'</p>'+review.proposals.map(item=>
+          '<details><summary>'+escape(({note:'Note',text:'Text draft',email:'Email draft',assignment:'Assignment plan'})[item.kind])+
+          ' · '+escape(item.title)+'</summary><p class="review-draft">'+escape(item.detail)+'</p>'+
+          item.sources.map(source=>'<button data-transcript="'+escape(review.recording)+'" data-offset="'+
+            Number(source.start_s)+'">'+stampTime(source.start_s)+' · '+escape(source.speaker)+'</button> '+
+            '<small>'+escape(source.text)+'</small><br>').join('')+'</details>').join('')+'</section>').join(''):'');
     displayedDay=day;
     timelineWidth=byId('day-content').clientWidth;
     renderTimeline(day);

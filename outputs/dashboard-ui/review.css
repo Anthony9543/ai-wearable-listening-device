@@ -33,6 +33,7 @@
 .transcript-top{margin-bottom:var(--s3)}
 .transcript-top h2{font-size:29px;line-height:1.1;letter-spacing:-.045em}
 .transcript-top .hint{margin-top:var(--s2)}
+.review-draft{white-space:pre-wrap}
 #transcript-detail audio{width:100%;height:36px}
 .transcript-marks{padding:var(--s3);margin-top:var(--s3);border:1px solid var(--border);border-radius:var(--radius);background:var(--surface)}
 .transcript-marks h3{margin-bottom:var(--s2)}

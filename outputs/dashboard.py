@@ -282,8 +282,22 @@ class DayIndex:
         totals["transcribed"] = sum(s=="faster-whisper" for s in jobs.values())
         totals["waiting"] = sum(s in ("queued","failed") for s in jobs.values())
         totals["stub"] = sum(s=="stub" for s in jobs.values())
+        reviews = []
+        current = {row["recording"]: (row["revision"], row["result_path"]) for row in rows
+                   if row["revision"] == row["done_revision"]}
+        review_db = self.store.root / "after-dock.sqlite3"
+        if review_db.is_file() and current:
+            try:
+                with closing(sqlite3.connect(review_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                    for recording, revision, artifact, payload in db.execute(
+                            "SELECT recording,revision,artifact,payload FROM reviews WHERE device=?", (device,)):
+                        if current.get(recording) == (revision, artifact):
+                            reviews.append({"recording": recording, **json.loads(payload)})
+            except (sqlite3.Error, ValueError):
+                pass
         return {"day":day.isoformat(),"start":lower,"end":upper,"blocks":blocks,"totals":totals,
-                "summary":{"people":sorted(people),"topics":[word for word,_ in topics.most_common(6)]}}
+                "summary":{"people":sorted(people),"topics":[word for word,_ in topics.most_common(6)],
+                           "reviews":reviews}}
 
 
 def recording_state(row):
@@ -336,7 +350,10 @@ class DashboardStatus:
             row = db.execute("SELECT seen_at,payload FROM device_status WHERE device_id=?", (device,)).fetchone()
             last_upload = db.execute("SELECT MAX(ingested_at) FROM segments WHERE device_id=?", (device,)).fetchone()[0]
             paused = bool(db.execute("SELECT paused FROM worker_control WHERE id=1").fetchone()[0])
-        return {"intake_up":self.available, "storage_bytes":self.used,
+        review_version = None
+        with suppress(OSError):
+            review_version = str((self.store.root / "after-dock.sqlite3").stat().st_mtime_ns)
+        return {"intake_up":self.available, "storage_bytes":self.used, "review_version":review_version,
                 "device":json.loads(row["payload"]) if row else None, "seen_at":row["seen_at"] if row else last_upload,
                 "last_upload":last_upload, "worker":worker_state(self.store,paused)}
 
@@ -467,7 +484,8 @@ def purge_recording(store, device, recording):
         raise Rejected(409, "WORKER_BUSY", "Pause the worker and retry after it finishes its current job") from exc
 
 
-def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", intake_ca=None):
+def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", intake_ca=None,
+               remote_origin=None):
     store = Store(data_dir)
     status = DashboardStatus(store,intake_url,intake_ca)
     day_index = DayIndex(store)
@@ -487,7 +505,13 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 await task
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    hosts = {host: f"http://{host}" for host in (f"127.0.0.1:{port}", f"localhost:{port}")}
+    if remote_origin:
+        remote = urlsplit(remote_origin)
+        if (remote.scheme != "https" or not remote.hostname or remote.username is not None or
+                remote_origin != f"https://{remote.netloc}"):
+            raise ValueError("Remote dashboard origin must be an exact HTTPS origin")
+        hosts[remote.netloc] = remote_origin
     hermes_origins = {"http://localhost:9123", "http://127.0.0.1:9123"}
     pending_snapshot = None
 
@@ -511,7 +535,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             response.headers.update(headers)
             return response
         if request.method not in ("GET", "HEAD") and (
-            request.headers.get("origin") != f"http://{host}" or
+            request.headers.get("origin") != hosts[host] or
             request.headers.get("x-wearable-dashboard") != "1"
         ):
             return JSONResponse({"error": {"message": "Dashboard controls require a same-origin request"}}, 403)
@@ -819,7 +843,8 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--intake-url", default="http://127.0.0.1:8765/healthz")
     parser.add_argument("--intake-ca", type=Path)
+    parser.add_argument("--remote-origin", help="Exact HTTPS origin of the private dashboard proxy")
     args = parser.parse_args()
-    uvicorn.run(create_app(args.data_dir, args.port, args.intake_url, args.intake_ca), host="127.0.0.1", port=args.port,
+    uvicorn.run(create_app(args.data_dir, args.port, args.intake_url, args.intake_ca, args.remote_origin), host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
 

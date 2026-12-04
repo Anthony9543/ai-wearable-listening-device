@@ -243,3 +243,9 @@ Run `python outputs/transcription_wer.py --reference EXPECTED.txt --wav TEST.wav
 
 The worker and WER harness accept `--device cuda` for local faster-whisper. CUDA requires compatible cuBLAS and cuDNN libraries. Speaker labeling remains CPU-based. [Faster-whisper GPU prerequisites](https://github.com/SYSTRAN/faster-whisper#gpu)
 
+# After-dock review
+
+Run `python outputs/after_dock.py --data-dir work/wearable-data --model qwen3.5-9b --since <Unix-seconds>` alongside the transcription worker. Set the cutoff to the time you want automatic review to begin. The review worker polls every 30 seconds and sends completed transcript text to the local LM Studio server on port 1234. It stores review results in `after-dock.sqlite3` within the data directory. The dashboard displays these in the selected day's summary, with links to each quoted passage.
+
+This first version reviews one recording at a time. It prepares notes, assignment plans, and draft texts or emails for review. It has no sending, reminder scheduling, or Hermes submission capability. Recordings above the automatic review size limit are flagged. Use `python outputs/after_dock_smoke.py` for a synthetic test against the same local model.
+

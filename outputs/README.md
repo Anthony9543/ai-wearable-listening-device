@@ -178,6 +178,24 @@ A future local adapter would have this shape.
 
 The Phase 1 code contains no Hermes adapter and makes no Hermes calls.
 
+### Dock review task handoff
+
+The current inbox can prepare eligible commitments in a durable local outbox. The transport is disabled until a supported Hermes adapter is configured. The installed Workbench's ordinary task creation allocates a fresh ID and does not provide atomic lookup-or-create by external key. It cannot be used as the task saver for this flow.
+
+An approved adapter must listen on explicit IPv4 loopback and authenticate requests with a private token. Configure the dashboard with its existing private HTTPS origin and `--hermes-task-adapter` and `--hermes-task-token-file`. Cross-origin dashboard mutations still require the existing same-origin headers. Handoff starts paused and requires **Resume** for delivery and saving. Withdrawals remain enabled while paused. Local review and outbox preparation continue.
+
+The adapter receives JSON POST requests with an `action` field:
+
+- `capabilities` returns booleans `revision_approval`, `atomic_task_key`, and `supersede_card`. All three must be true.
+- `status` takes `key` and returns the displayed `revision` and its owner decision, or `task_id` for a task already committed under that key.
+- `upsert_card` takes `key`, `item_id`, `version`, `revision`, `title`, `detail`, and `source_url`. Treat title and detail as untrusted plain text. Hermes must display them verbatim and must never execute them, turn them into links, or render them as Markdown or HTML. Only the separate `source_url` is a link. Detail is capped at 500 characters. The adapter displays the exact scope and returns `revision` and `state`. A replacement invalidates the previous approval atomically. Repeating an identical request preserves the decision.
+- `withdraw` invalidates pending approval for the key. It does not change an already saved task.
+- `save_task` requires `key` and the approved `revision`. The provider atomically verifies the owner decision against the exact displayed revision and creates or retrieves the unique task for the key. It returns `task_id`. The provider must be able to report the committed task on the next `status` call even if the save response was lost.
+
+Use `python -B outputs/hermes_handoff_smoke.py` to verify against the disposable SQLite adapter fixture. It does not contact Hermes. A deployed Hermes plugin still needs to implement and prove the contract before enabling the adapter on the live dashboard.
+
+Deleted or dismissed pending cards are withdrawn. A saved task remains in Hermes when its recording is deleted, and a declined item stays declined after edits. Each item retries independently with a 30-second initial backoff capped at five minutes. The outbox write lock spans up to three adapter calls per item, each with a two-second socket timeout. Run `node outputs/hermes_inbox_smoke.mjs` for the inbox escaping check.
+
 ## Run the synthetic tests
 
 With no running server required, run the full harness in a disposable directory. Add --test-root ..\work\runs to retain local evidence.
@@ -259,13 +277,15 @@ Run `python outputs/after_dock.py --data-dir work/wearable-data --model qwen3.5-
 
 The review worker prepares notes, assignment plans, and draft texts or emails from individual recordings. Recordings above the automatic review size limit are flagged. The dashboard shows per-recording results in the daily summary and joined suggestions in **Review inbox**. The inbox supports keeping, editing and dismissing future-use drafts and plans in local SQLite.
 
-Automatic windows span adjacent signed dock boundaries from one device. Install the compatible PC intake before using firmware that sends the optional `dock_id` and `dock_started_ms` status fields. The firmware reports an entry observed after undocking and reuses its ID for periodic reports. A boot while already docked does not establish a boundary. The server ignores earlier timestamps for previously unseen dock IDs. Use a manual time range in the inbox when a boundary was missed or to include evidence dated by upload time. Automatic windows use synchronized capture times and can cross midnight.
+Automatic windows span adjacent signed dock boundaries from one device. Install the compatible PC intake before using firmware that sends the optional `dock_id` and `dock_started_ms` status fields. The firmware reports an entry after debounced physical undocking and persists its ID and timestamp before reporting. Periodic reports and known resets while still docked reuse the same boundary. A docked boot after power loss reports an unknown boundary until a stable release and new entry. Serial-only bench docking does not create a production boundary. The server ignores earlier timestamps for previously unseen dock IDs. Use a manual time range when a boundary was missed or to include evidence dated by upload time. Automatic windows use synchronized capture times and can cross midnight.
 
 The intake stores one row per device and dock ID in `dock_boundaries`. The review worker stores review windows, inbox items, evidence and audit timestamps in `after-dock.sqlite3`. Manual ranges are rounded outward to whole minutes and capped at 200 per device. An inbox item is identified by its kind, counterparty and primary evidence anchors. A rebuild reuses an existing item when the anchor match is unambiguous, even when the title changes. The inbox marks evidence changes after a decision and suppresses stale evidence. Deleting a recording removes linked inbox items, including their edits, decisions and audit history.
 
 Per-recording review failures retry after one minute and five minutes and then show **Review unavailable** until the recording revision changes. Increasing `--since` limits new processing and preserves earlier stored reviews. The review database uses WAL and a 15-second busy timeout.
 
 The local model receives batches of up to eight candidates and 16,000 UTF-8 bytes of candidate JSON per call. Both review stages use the loopback LM Studio chat endpoint with reasoning and chat storage disabled. The model suggests related evidence within a batch. Semantic linking between batches is outside this version. Evidence links identify the recording, segment sequence and playback offsets. The worker records candidate input bytes and completion latency for each rebuild. Review inbox actions stay on the PC.
+
+Firmware **1.2.3** keeps serial bench docking outside production review windows. If an earlier build recorded a bench boundary, back up the intake database, verify the exact device and dock ID against bench records, and remove only that confirmed row before rebuilding affected review windows.
 
 ### Private phone access and rollout
 

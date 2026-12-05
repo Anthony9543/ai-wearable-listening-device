@@ -46,6 +46,17 @@ CREATE TABLE IF NOT EXISTS review_failures (
     attempts INTEGER NOT NULL, retry_at REAL NOT NULL,
     PRIMARY KEY(device,recording,revision,artifact)
 );
+CREATE TABLE IF NOT EXISTS hermes_handoff_control (
+    id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO hermes_handoff_control VALUES (1,1);
+CREATE TABLE IF NOT EXISTS hermes_outbox (
+    item_id TEXT PRIMARY KEY, proposal_key TEXT NOT NULL, version INTEGER NOT NULL,
+    snapshot TEXT NOT NULL, state TEXT NOT NULL, task_id TEXT, evidence_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hermes_handoff_retry (
+    item_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL, retry_at REAL NOT NULL
+);
 """
 
 
@@ -173,12 +184,16 @@ def queue_range(root, device, requested):
 def queue_dock_windows(source, target):
     if not source.execute("SELECT 1 FROM sqlite_master WHERE name='dock_boundaries'").fetchone():
         return
+    has_ambiguities = source.execute("SELECT 1 FROM sqlite_master WHERE name='dock_boundary_ambiguities'").fetchone()
     rows = source.execute("""SELECT device_id,dock_id,started_ms,
         LAG(dock_id) OVER docks,LAG(started_ms) OVER docks FROM dock_boundaries
         WINDOW docks AS (PARTITION BY device_id ORDER BY started_ms,dock_id)""")
     with target:
         for device, dock, end, previous, start in rows:
             if start is not None and end > start:
+                if has_ambiguities and source.execute("""SELECT 1 FROM dock_boundary_ambiguities
+                    WHERE device_id=? AND observed_ms>? AND observed_ms<=?""", (device, start, end)).fetchone():
+                    continue
                 window = digest([device, "dock", previous, dock])
                 target.execute("""INSERT OR IGNORE INTO review_windows(id,device,kind,start,end)
                                   VALUES (?,?,'dock',?,?)""", (window, device, start / 1000, end / 1000))
@@ -210,7 +225,7 @@ def window_candidates(target, device, kind, start, end, current):
                     and part["capture_end"] <= end for part in parts
                 ):
                     sources.append({**span, "artifact": artifact})
-            if sources and (proposal["kind"] not in ("email", "text")
+            if sources and (proposal["kind"] not in ("email", "text", "follow_up")
                             or any(span["speaker"] == "Anthony" for span in sources)):
                 candidate = {**proposal, "sources": sources}
                 if "commitment_sources" in proposal and not any(
@@ -304,14 +319,16 @@ def build_items(window, device, candidates, model, complete):
         if kind in ("email", "text") and not counterparty and not uncertainty:
             uncertainty = "Confirm the recipient."
         item = result.setdefault(item_id, {**candidate, "uncertainty": uncertainty, "sources": {},
-                                           "identity_counterparty": counterparty, "identity_sources": [
+                                           "direct_source_ids": [], "identity_counterparty": counterparty, "identity_sources": [
                                                {"recording": span["recording"], "start_s": span["start_s"]}
                                                for span in candidate["sources"]]})
+        item["direct_source_ids"].extend(digest(span) for span in candidate["sources"])
         for source_id in (index, *sorted(related.get(index, ()))):
             for span in candidates[source_id]["sources"]:
                 item["sources"][digest(span)] = span
     for item in result.values():
         item["sources"] = [item["sources"][key] for key in sorted(item["sources"])]
+        item["direct_source_ids"] = sorted(set(item["direct_source_ids"]))
     return result, seconds, bytes_in, batches
 
 
@@ -324,7 +341,7 @@ def rebuild_windows(root, source, target, model, complete):
         if device not in recordings:
             recordings[device] = current_recordings(source, device)
         candidates = window_candidates(target, device, kind, start, end, recordings[device])
-        fingerprint = digest(["dock-window-anchor-v1", model, candidates])
+        fingerprint = digest(["dock-window-anchor-handoff-v1", model, candidates])
         if fingerprint == previous_hash:
             continue
         try:
@@ -377,10 +394,12 @@ def publish_window(target, window, device, items, fingerprint, seconds, bytes_in
 def visible_proposal(payload, current):
     proposal = json.loads(payload)
     for span in proposal["sources"]:
+        span["direct"] = digest(span) in proposal.get("direct_source_ids", ())
         row = current.get(span["recording"])
         if row is None or row[:2] != (span["revision"], span["artifact"]):
             return None
         span["playable"] = row[2]
+        span["citation"] = digest([span["revision"], span["artifact"]])
     return proposal
 
 
@@ -393,7 +412,8 @@ def list_inbox(root, source, device, window):
             FROM review_windows WHERE device=? ORDER BY id=? DESC,end DESC,id LIMIT 50""", (device, window)).fetchall()
         if window is None and windows:
             window = windows[0]["id"]
-        rows = db.execute("""SELECT i.* FROM inbox_items i JOIN review_windows w ON w.id=i.window_id
+        rows = db.execute("""SELECT i.*, h.state AS handoff_state, h.evidence_hash AS handoff_evidence FROM inbox_items i
+            JOIN review_windows w ON w.id=i.window_id LEFT JOIN hermes_outbox h ON h.item_id=i.id
             WHERE w.device=? AND i.window_id=? AND i.proposal IS NOT NULL ORDER BY i.state!='pending',i.id""",
             (device, window))
         items = []
@@ -406,11 +426,15 @@ def list_inbox(root, source, device, window):
                 proposal.pop("identity_counterparty", None)
                 proposal.pop("commitment_sources", None)
                 items.append({**proposal, "id": row["id"], "state": row["state"], "edited_text": row["edited_text"],
+                              "handoff_state": row["handoff_state"],
                               "version": row["version"],
-                              "evidence_changed": row["reviewed_hash"] is not None
-                              and row["reviewed_hash"] != row["evidence_hash"]})
+                              "evidence_changed": (
+                                  row["reviewed_hash"] is not None and row["reviewed_hash"] != row["evidence_hash"]
+                              ) or (row["handoff_state"] == "saved" and row["handoff_evidence"] != row["evidence_hash"])})
         failures = review_failure_status(db, device, current)
-    return {"windows": [dict(row) for row in windows], "selected": window, "items": items, "review_failures": failures}
+        paused = bool(db.execute("SELECT paused FROM hermes_handoff_control WHERE id=1").fetchone()[0])
+    return {"windows": [dict(row) for row in windows], "selected": window, "items": items,
+            "handoff_paused": paused, "review_failures": failures}
 
 
 def review_failure_status(db, device, current):
@@ -433,6 +457,8 @@ def purge_sources(root, device, recording):
         items = db.execute("SELECT window_id,item_id FROM inbox_item_sources WHERE device=? AND recording=?",
                            (device, recording)).fetchall()
         for window, item in items:
+            db.execute("UPDATE hermes_outbox SET snapshot='{}' WHERE item_id=?", (item,))
+            db.execute("DELETE FROM hermes_handoff_retry WHERE item_id=?", (item,))
             db.execute("DELETE FROM inbox_items WHERE window_id=? AND id=?", (window, item))
             db.execute("DELETE FROM inbox_item_identity WHERE window_id=? AND item_id=?", (window, item))
             db.execute("DELETE FROM inbox_audit WHERE window_id=? AND item_id=?", (window, item))

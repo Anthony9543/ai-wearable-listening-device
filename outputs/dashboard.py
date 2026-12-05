@@ -25,6 +25,7 @@ from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
 from storage import Store, file_lock, stable_id
 from dashboard_review import alerts, retention
+from review_inbox import Decision, ManualRange, decide, list_inbox, purge_sources, queue_range
 
 ASSETS = Path(__file__).resolve().parent / "dashboard-ui"
 MAX_SEGMENT_SECONDS = FULL_BYTES / (RATE * SAMPLE_BYTES)
@@ -465,6 +466,7 @@ def purge_recording(store, device, recording):
                 connection.execute("DELETE FROM recording_annotations WHERE device_id=? AND recording_id=?", key)
                 connection.execute("DELETE FROM moment_reviews WHERE device_id=? AND recording_id=?", key)
             try:
+                purge_sources(store.root, device, recording)
                 for receipt in receipts:
                     for suffix in (".pcm", ".json", ".pcm.tmp", ".json.tmp"):
                         (store.segments / (receipt["receipt_id"] + suffix)).unlink(missing_ok=True)
@@ -476,7 +478,7 @@ def purge_recording(store, device, recording):
                     for child in folder.iterdir():
                         child.unlink()
                     folder.rmdir()
-            except OSError as exc:
+            except (OSError, sqlite3.Error) as exc:
                 raise Rejected(503, "PURGE_PENDING", "Recording hidden. Retry file removal from Sync.") from exc
             with store.connect() as connection:
                 connection.execute("UPDATE deleted_recordings SET purged=1 WHERE device_id=? AND recording_id=?", key)
@@ -580,6 +582,21 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
     @app.get("/api/day/{device}")
     def recording_day(device: Identifier, day: date):
         return day_index.day(device,day)
+
+    @app.get("/api/inbox/{device}")
+    def review_inbox(device: Identifier, window: Identifier | None = None):
+        with store.connect() as connection:
+            return list_inbox(store.root, connection, device, window)
+
+    @app.post("/api/inbox/{device}/ranges", status_code=202)
+    def manual_review(device: Identifier, update: ManualRange):
+        return {"window": queue_range(store.root, device, update)}
+
+    @app.put("/api/inbox/{device}/{window}/{item}")
+    def save_inbox_decision(device: Identifier, window: Identifier, item: Identifier, update: Decision):
+        with store.connect() as connection:
+            decide(store.root, connection, device, window, item, update)
+        return {"saved": True}
 
     @app.get("/api/overview")
     def overview(device: Identifier | None = None, page: int = 1):

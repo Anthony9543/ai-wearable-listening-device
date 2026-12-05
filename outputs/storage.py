@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS segments (
 CREATE TABLE IF NOT EXISTS device_status (
     device_id TEXT PRIMARY KEY, sent_ms INTEGER NOT NULL, seen_at REAL NOT NULL, payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dock_boundaries (
+    device_id TEXT NOT NULL, dock_id TEXT NOT NULL, started_ms INTEGER NOT NULL,
+    PRIMARY KEY(device_id,dock_id)
+);
+CREATE INDEX IF NOT EXISTS dock_boundary_order ON dock_boundaries(device_id,started_ms);
 CREATE TABLE IF NOT EXISTS device_settings (
     device_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(device_id, revision)

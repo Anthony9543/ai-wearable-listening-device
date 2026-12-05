@@ -37,6 +37,8 @@ class DeviceStatus(DeviceEnvelope):
     battery_adc_mv: Annotated[int, Field(ge=0, le=3300)] | None
     battery_pct: Annotated[int, Field(ge=0, le=100)] | None
     docked: bool
+    dock_id: Identifier | None = None
+    dock_started_ms: Offset | None = None
     charging: bool | None
     charge_state: Literal["charging", "done", "fault", "not_docked", "bench"] | None = None
     bench: bool = False
@@ -90,13 +92,33 @@ def save_status(store, model):
         previous = connection.execute(
             "SELECT sent_ms,payload FROM device_status WHERE device_id=?", (model.device_id,)
         ).fetchone()
-        payload = model.model_dump_json()
+        fields = model.model_dump()
+        if model.dock_id is None and model.dock_started_ms is None:
+            del fields["dock_id"], fields["dock_started_ms"]
+        payload = json.dumps(fields, separators=(",", ":"), ensure_ascii=False)
         if previous and model.sent_at_ms <= previous["sent_ms"]:
             if model.sent_at_ms == previous["sent_ms"] and payload == previous["payload"]:
                 return {"stored": True}
             raise Rejected(409, "STALE_STATUS", "A newer status is already stored")
         if latest(connection, model.device_id, model.applied_revision) is None and model.last_error != "SETTINGS_REVISION_REGRESSED":
             raise Rejected(409, "UNKNOWN_SETTINGS_REVISION", "Settings revision is unavailable")
+        if "dock_id" in fields:
+            if (not model.docked or model.dock_id is None or model.dock_started_ms is None
+                    or not 0 < model.dock_started_ms <= model.sent_at_ms):
+                raise Rejected(422, "INVALID_DOCK_BOUNDARY", "A dock boundary requires a dock ID and start time")
+            boundary = connection.execute(
+                "SELECT started_ms FROM dock_boundaries WHERE device_id=? AND dock_id=?",
+                (model.device_id, model.dock_id),
+            ).fetchone()
+            if boundary and boundary["started_ms"] != model.dock_started_ms:
+                raise Rejected(409, "DOCK_BOUNDARY_CHANGED", "This dock ID already has a start time")
+            if not boundary:
+                latest_boundary = connection.execute(
+                    "SELECT MAX(started_ms) FROM dock_boundaries WHERE device_id=?", (model.device_id,)
+                ).fetchone()[0]
+                if latest_boundary is None or model.dock_started_ms > latest_boundary:
+                    connection.execute("INSERT INTO dock_boundaries VALUES (?,?,?)",
+                                       (model.device_id, model.dock_id, model.dock_started_ms))
         connection.execute(
             """INSERT INTO device_status VALUES (?,?,?,?) ON CONFLICT(device_id)
                DO UPDATE SET sent_ms=excluded.sent_ms,seen_at=excluded.seen_at,payload=excluded.payload""",

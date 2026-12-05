@@ -60,3 +60,21 @@
 .dialog-close{border-top:1px solid var(--border);padding:var(--s2) var(--s4);display:flex;justify-content:flex-end}
 @media(max-width:600px){.transcript-row{grid-template-columns:56px minmax(0,1fr);gap:var(--s2)}.transcript-row p{grid-column:2}.transcript-row strong{align-self:center}#transcript-detail{padding:var(--s3)}.timeline-legend span:last-child{margin-inline-start:0}}
 
+.inbox-panel { display: grid; grid-template-columns: minmax(0,1fr); gap: 1rem; }
+.inbox-panel > label,
+.inbox-range label,
+.inbox-edit label { display: grid; grid-template-columns: minmax(0,1fr); gap: .35rem; }
+.inbox-panel select { min-width: 0; max-width: 100%; }
+.inbox-window-dates { display: none; }
+@media (max-width: 600px) { .inbox-window-dates { display: block; margin: -.6rem 0 0; } }
+.inbox-range form,
+.inbox-edit form { margin-top: .75rem; }
+.inbox-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,24rem),1fr)); align-items: start; gap: 1rem; }
+.inbox-card { min-width: 0; padding: 1rem; border: 1px solid var(--strong-border); border-radius: .75rem; overflow-wrap: anywhere; }
+.inbox-card > .review-row:first-child { margin-top: 0; }
+.inbox-card h3 { margin: .65rem 0; }
+.inbox-card details { margin: .75rem 0; }
+.inbox-evidence { padding-inline-start: 1.1rem; }
+.inbox-evidence li + li { margin-top: .6rem; }
+.inbox-uncertainty { font-size: .9rem; font-weight: 600; }
+.inbox-edit textarea { width: 100%; max-width: 100%; font: inherit; padding: .55rem; }

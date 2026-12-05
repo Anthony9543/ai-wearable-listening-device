@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -133,6 +134,10 @@ uint64_t nextRecording = 0;
 unsigned sequence = 0;
 unsigned bookmarkCount = 0;
 uint32_t dockActiveSince = 0;
+bool observedUndocked = false;
+uint32_t dockNumber = 0;
+int64_t dockStartedUs = 0;
+uint64_t dockStartedMs = 0;
 uint32_t buttonChangedAt = 0;
 uint32_t buttonPressedAt = 0;
 uint32_t nextSynthetic = 0;
@@ -914,6 +919,16 @@ bool sendDeviceStatus() {
     report["battery_pct"] = lipoPercent(undockedMv);
   }
   report["docked"] = true;
+  if (dockStartedUs && syncedClock()) {
+    if (!dockStartedMs) {
+      timeval now;
+      gettimeofday(&now, nullptr);
+      const int64_t elapsedMs = (esp_timer_get_time() - dockStartedUs) / 1000;
+      dockStartedMs = int64_t(now.tv_sec) * 1000 + now.tv_usec / 1000 - elapsedMs;
+    }
+    report["dock_id"] = bootId + "-" + String(dockNumber);
+    report["dock_started_ms"] = dockStartedMs;
+  }
   report["under_charge"] = !usbBench;
   report["charge_state"] = usbBench ? "bench" : chargeState;
   report["charging"] = nullptr;
@@ -1163,6 +1178,7 @@ void loop() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     docked = false;
+    observedUndocked = true;
     radioSleepUntil = 0;
     setCpuFrequencyMhz(80);
     waitingToDock = false;
@@ -1184,6 +1200,9 @@ void loop() {
       stopCapture();
       setCpuFrequencyMhz(160);
       docked = true;
+      dockStartedUs = observedUndocked ? esp_timer_get_time() : 0;
+      dockStartedMs = 0;
+      if (dockStartedUs) ++dockNumber;
       chargeState = nullptr;
       chargeWindow = millis();
       chargeEdges = 0;
@@ -1197,6 +1216,7 @@ void loop() {
     }
   } else if (!signal) {
     waitingToDock = false;
+    observedUndocked = true;
   }
   refreshLedMode();
   if (docked) {

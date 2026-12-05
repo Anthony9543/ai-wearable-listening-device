@@ -12,6 +12,7 @@ const icons = {
   bookmark:'<path d="M6 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4z"/>',
   transcript:'<path d="M14 3H6v18h12V7zM14 3v5h4M9 12h6m-6 4h6"/>',
   queue:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
+  inbox:'<path d="M3 12l3-7h12l3 7v7H3zM3 12h5l2 3h4l2-3h5"/>',
   next:'<path d="m9 6 6 6-6 6"/>',
   grid:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
   layers:'<path d="m12 3 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/>',
@@ -67,6 +68,7 @@ const views = {
   home:['Daily overview','Home',''],
   recordings:['Recordings','Recordings','Listen to your recordings and review their transcripts.'],
   moments:['Moments','Moments','Review passages matched by your local keyword rules.'],
+  inbox:['Review inbox','Review inbox','Read drafts and plans from a dock session or a time range.'],
   search:['Transcript search','Search','Find a passage and jump to that moment in the audio.'],
   settings:['Settings','Settings','Device changes apply on the next successful dock sync.'],
 };
@@ -162,6 +164,63 @@ function viewName() {
   const choice=location.hash.slice(1);
   return Object.hasOwn(views,choice)?choice:'home';
 }
+let inboxWindow, inboxRequest=0;
+const proposalKinds={note:'Note',text:'Text draft',email:'Email draft',assignment:'Assignment plan'};
+function inboxItem(item) {
+  return '<article class="inbox-card" data-item="'+escape(item.id)+'" data-version="'+item.version+'">'+
+    '<div class="review-row">'+badge(proposalKinds[item.kind])+badge(({pending:'Pending',kept:'Kept',dismissed:'Dismissed'})[item.state])+'</div>'+
+    '<h3>'+escape(item.title)+'</h3>'+
+    (item.evidence_changed?'<p class="inbox-uncertainty">Evidence changed after your decision.</p>':'')+
+    (item.uncertainty?'<p class="inbox-uncertainty">'+escape(item.uncertainty)+'</p>':'')+
+    '<p class="review-draft">'+escape(item.edited_text??item.detail)+'</p>'+
+    '<details><summary>Evidence ('+item.sources.length+')</summary><ul class="inbox-evidence">'+item.sources.map(source=>
+      '<li><button data-transcript="'+escape(source.recording)+'" data-offset="'+Number(source.start_s)+'">'+
+       (source.playable?'Open audio at ':'Open transcript at ')+escape(stampTime(source.start_s))+'</button> '+
+       '<strong>'+escape(source.speaker)+'</strong><br><small>'+escape(source.text)+
+       (source.segments.some(segment=>segment.time_uncertain)?' · Recording time estimated from upload':'')+'</small></li>'
+    ).join('')+'</ul></details>'+
+    '<div class="review-row"><button type="button" data-inbox-action="keep">Keep</button>'+
+    '<button type="button" data-inbox-action="dismiss">Dismiss</button></div>'+
+    '<details class="inbox-edit"><summary>Edit local text</summary><form class="inbox-edit-form">'+
+    '<label>Draft or plan<textarea name="text" rows="5" maxlength="3000" required>'+escape(item.edited_text??item.detail)+'</textarea></label>'+
+    '<button type="submit">Save edit</button></form></details></article>';
+}
+async function renderInbox() {
+  const request=++inboxRequest, device=selected;
+  if(!device){content.innerHTML='<section class="panel"><p class="empty">Connect a wearable to review its recordings.</p></section>';return;}
+  try {
+    const result=await api('/api/inbox/'+encodeURIComponent(device)+(inboxWindow?'?window='+encodeURIComponent(inboxWindow):''));
+    if(request!==inboxRequest||viewName()!=='inbox'||device!==selected)return;
+    inboxWindow=result.selected;
+    const current=result.windows.find(window=>window.id===inboxWindow);
+    const status=!current?'Waiting for two reported dock boundaries. You can review a time range now.':
+      !current.rebuilt_at?'Queued for the local review worker.':
+      result.items.length?'':'No suggestions from the completed recordings in this range.';
+    content.innerHTML='<section class="panel inbox-panel">'+
+      (result.windows.length?'<label>Review window <select id="inbox-window">'+result.windows.map(window=>
+        '<option value="'+escape(window.id)+'"'+(window.id===inboxWindow?' selected':'')+'>'+
+        (window.kind==='dock'?'Dock session':'Manual range')+' · '+escape(stamp(window.start))+' – '+escape(stamp(window.end))+'</option>').join('')+
+        '</select></label>':'')+
+      (current?'<p class="hint inbox-window-dates">'+escape(stamp(current.start)+' – '+stamp(current.end))+'</p>':'')+
+      '<details class="inbox-range"><summary>Review a time range</summary><form id="inbox-range-form" class="review-row">'+
+      '<label>Start <input name="start" type="datetime-local" required></label><label>End <input name="end" type="datetime-local" required></label>'+
+      '<button type="submit">Queue review</button></form></details>'+
+      (status?'<p class="hint">'+escape(status)+'</p>':'')+
+      '<div class="inbox-list">'+result.items.map(inboxItem).join('')+'</div></section>';
+    if(byId('inbox-window'))byId('inbox-window').onchange=event=>{inboxWindow=event.target.value;renderInbox();};
+  } catch(error) {
+    if(request===inboxRequest&&viewName()==='inbox')showNotice(error.message,true);
+  }
+}
+async function inboxDecision(card, action, text) {
+  const device=selected, window=inboxWindow;
+  try {
+    await api('/api/inbox/'+encodeURIComponent(device)+'/'+encodeURIComponent(window)+'/'+encodeURIComponent(card.dataset.item),
+      'PUT',{action,version:Number(card.dataset.version),...(text===undefined?{}:{text})});
+    if(viewName()==='inbox'&&selected===device&&inboxWindow===window)await renderInbox();
+    showNotice(action==='dismiss'?'Dismissed.':'Saved locally.');
+  } catch(error) { showNotice(error.message,true); }
+}
 let momentsPage = 1, momentsState = 'pending', momentsRequest = 0;
 async function renderMoments() {
   const device = selected;
@@ -217,6 +276,7 @@ function render() {
   content.innerHTML=view==='home'?home(device):view==='settings'?settings(device):view==='recordings'?recordings():'';
   if(view==='home'){renderStatus();renderDay();}
   if(view==='moments')renderMoments();
+  if(view==='inbox')renderInbox();
   if(view==='recordings'){
     byId('prev-recordings').onclick=()=>{page--;refresh().catch(e=>showNotice(e.message,true));};
     byId('next-recordings').onclick=()=>{page++;refresh().catch(e=>showNotice(e.message,true));};
@@ -231,7 +291,7 @@ byId('refresh').onclick=async ()=>{
   try { await refresh(); showNotice('Updated.'); }
   catch (error) { showNotice(error.message,true); }
 };
-selector.onchange=()=>{selected=selector.value;page=1;momentsPage=1;strip=null;byId('results').hidden=true;showNotice('');refresh().catch(e=>showNotice(e.message,true));};
+selector.onchange=()=>{selected=selector.value;page=1;momentsPage=1;inboxWindow=null;strip=null;byId('results').hidden=true;showNotice('');refresh().catch(e=>showNotice(e.message,true));};
 window.addEventListener('hashchange',()=>{
   showNotice('');
   if(viewName()==='home' && page!==1){
@@ -240,6 +300,24 @@ window.addEventListener('hashchange',()=>{
   } else render();
 });
 content.addEventListener('submit',event=>{
+  if(event.target.id==='inbox-range-form'){
+    event.preventDefault();
+    const fields=new FormData(event.target), device=selected;
+    const start=new Date(fields.get('start')).getTime()/1000, end=new Date(fields.get('end')).getTime()/1000;
+    if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start||end-start>7*86400||end>Date.now()/1000+60){
+      showNotice('Choose a past time range of up to seven days.',true);return;
+    }
+    api('/api/inbox/'+encodeURIComponent(device)+'/ranges','POST',{start,end}).then(result=>{
+      if(viewName()!=='inbox'||device!==selected)return;
+      inboxWindow=result.window;renderInbox();showNotice('Review queued.');
+    }).catch(error=>showNotice(error.message,true));
+    return;
+  }
+  if(event.target.matches('.inbox-edit-form')){
+    event.preventDefault();
+    inboxDecision(event.target.closest('[data-item]'),'edit',new FormData(event.target).get('text'));
+    return;
+  }
   if (event.target.id==='retention-form') {
     event.preventDefault();
     const retention_days=Number(new FormData(event.target).get('days'));
@@ -256,6 +334,10 @@ content.addEventListener('submit',event=>{
 content.addEventListener('click', event=>{
   const button=event.target.closest('button');
   if (!button) return;
+  if(button.dataset.inboxAction){
+    inboxDecision(button.closest('[data-item]'),button.dataset.inboxAction);
+    return;
+  }
   if (button.dataset.momentState) {
     const {recording, moment}=button.closest('[data-moment]').dataset;
     button.disabled=true;
@@ -303,6 +385,7 @@ function summaryPanel() {
   const pending=data.pending_items===null?'<p class="hint">Open the local Hermes inbox to load pending items.</p>':
     data.pending_items.length?'<ul>'+data.pending_items.map(a=>'<li>'+escape(a.title)+'</li>').join('')+'</ul>':'<p class="hint">No pending Hermes items.</p>';
   return '<section class="panel summary-panel">'+header('Daily summary','transcript')+'<div id="day-summary"><p class="hint">Loading selected day…</p></div>'+
+    '<div class="inbox-link"><a href="#inbox">Review inbox &rsaquo;</a></div>'+
     '<div class="inbox-link"><a href="http://127.0.0.1:9123/workbench?wearable=approvals">Pending action items &rsaquo;</a>'+pending+'</div></section>';
 }
 function reviewOverview(device) {
@@ -464,6 +547,8 @@ async function pollStatus() {
     const old=strip?strip.last_upload:getDevice()?.last_upload;
     const oldReview=strip?.review_version;
     strip=response;renderWorker(strip.worker);renderStatus();
+    if(viewName()==='inbox'&&oldReview!==response.review_version&&
+       !content.querySelector('.inbox-edit[open], .inbox-range[open]'))await renderInbox();
     if(old!==response.last_upload){
       for(const key of dayCache.keys()) if(key.startsWith(device+'/'))dayCache.delete(key);
       if(viewName()==='home'&&byId('day-picker'))await refresh();

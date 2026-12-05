@@ -146,16 +146,18 @@ function settings(device) {
   if (!device) return '<section class="panel"><p class="empty">A device must report or upload before settings can be queued.</p></section>';
   const d=device.desired, a=device.applied;
   const field = (name,label,control,display,hint='') => '<div class="field"><label for="'+name+'">'+label+'</label>'+control+'<small class="hint">Applied '+escape(a?display(a[name]):'unknown')+'</small>'+(hint?'<small class="hint">'+hint+'</small>':'')+'</div>';
-  const numeric=(key,lo,hi)=>'<input type="number" id="'+key+'" name="'+key+'" min="'+lo+'" max="'+hi+'" value="'+d[key]+'" required>';
+  const numeric=(key,lo,hi,value=d[key])=>'<input type="number" id="'+key+'" name="'+key+'" min="'+lo+'" max="'+hi+'" value="'+value+'" required>';
   const dbm=n=>n/4+' dBm';
   const sameRevision=a?.revision===d.revision;
   const agrees=sameRevision && Object.keys(d).every(key=>d[key]===a[key]);
-  const sync=agrees?badge('Applied · r'+d.revision,'good'):badge((sameRevision?'Device differs · r':'Pending report · r')+d.revision,'warn');
+  const sync=d.revision===0?badge('Device defaults',a?'good':'warn'):
+    agrees?badge('Applied · r'+d.revision,'good'):badge((sameRevision?'Device differs · r':'Pending report · r')+d.revision,'warn');
   return '<form id="settings-form" class="panel">'+header('Next-dock settings','settings',sync)+'<div class="fields">'
     +field('recording_enabled','Recording','<input type="checkbox" name="recording_enabled" id="recording_enabled" '+(d.recording_enabled?'checked':'')+'>',v=>v?'On':'Off')
     +field('tx_quarter_dbm','Wi-Fi TX power','<select id="tx_quarter_dbm" name="tx_quarter_dbm">'+tx.map(n=>'<option value="'+n+'" '+(n===d.tx_quarter_dbm?'selected':'')+'>'+dbm(n)+'</option>').join('')+'</select>',dbm,
       device.status?.tx_power_source==='bench_override'?'USB bench is currently using '+escape(dbm(device.status.effective_tx_quarter_dbm))+'.':'')
-    +field('segment_seconds','Segment length (seconds)',numeric('segment_seconds',15,300),v=>v+' s')
+    +field('segment_seconds','Chunk length (seconds)',numeric('segment_seconds',15,300,d.revision?d.segment_seconds:''),v=>v+' s',
+      d.revision?'':'Choose a length for the first saved revision. Production 1.3.0 defaults to 60 seconds.')
     +field('led_brightness','LED brightness (%)',numeric('led_brightness',0,100),v=>v?v+'%':'Off','0 turns the LED off, including fault indications.')
     +field('voice_sensitivity','Voice sensitivity',numeric('voice_sensitivity',0,100),String,'Reserved for future voice detection.')
     +'</div><div class="settings-foot"><button type="submit" class="primary">Queue settings</button><span class="hint">Applies after the device drains its upload queue.</span></div></form>';
@@ -450,7 +452,7 @@ const speakerLabel = span => '<strong class="'+speakerTone(span)+'"'+
 async function openTranscript(recording, offset=0, play=false, citation=null, device=selected) {
   const dialog=byId('transcript-dialog'), detail=byId('transcript-detail');
   const query=citation?'?citation='+encodeURIComponent(citation):'';
-  const {annotation,spans,gaps=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript'+query);
+  const {annotation,spans,gaps=[],capture_warnings=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript'+query);
   if(citation&&!rec?.playable)throw new Error('Source audio unavailable');
   const speakers=[...new Set(spans.map(s=>s.id))];
   const marks=rec?.bookmarks||[];
@@ -465,6 +467,12 @@ async function openTranscript(recording, offset=0, play=false, citation=null, de
   }).join('');
   detail.innerHTML='<div class="transcript-top"><p class="context">TRANSCRIPT</p><h2 id="transcript-title">'+escape(recording)+'</h2><p class="hint">'+(rec?lengthLabel(rec.seconds)+' · ':'')+escape(annotation.tag||'No tag')+'</p></div>'+
     (speaker_feedback_stale?'<p class="hint">Speaker confirmations changed. Re-run this recording for updated automatic labels.</p>':'')+
+    (capture_warnings.length?'<details class="transcript-edit"><summary>Capture warnings</summary><ul>'+capture_warnings.map(chunk=>{
+      const facts=[];
+      if(chunk.dropped_samples>0)facts.push(count(chunk.dropped_samples)+' dropped samples');
+      if(chunk.segment_seconds!=null&&chunk.segment_seconds!==60)facts.push(chunk.segment_seconds+' s configured length');
+      return '<li>Chunk '+count(chunk.segment_seq+1)+' · '+escape(facts.join(' · '))+'</li>';
+    }).join('')+'</ul></details>':'')+
     (gaps.length?'<div class="empty"><strong>Some audio segments are missing.</strong><ul>'+gaps.map(gap=>
       '<li>At '+escape(stampTime(gap.audio_offset_s))+': missing segment '+escape(gap.first_missing_seq)+
       (gap.first_missing_seq===gap.last_missing_seq?'':'–'+escape(gap.last_missing_seq))+'</li>').join('')+'</ul></div>':'')+

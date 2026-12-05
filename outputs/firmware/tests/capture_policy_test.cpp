@@ -39,6 +39,25 @@ int main() {
   static_assert(!recoverBytes(2, 0, chunk).valid);
   static_assert(!recoverBytes(2, chunk * 5, chunk).valid);
 
+  DockTransfer transfer;
+  assert(transfer.retryReady(100));
+  transfer.defer(100);
+  assert(!transfer.retryReady(3099));
+  assert(transfer.retryReady(3100));
+  transfer.defer(3100);
+  assert(!transfer.retryReady(9099));
+  assert(transfer.retryReady(9100));
+  transfer.chunkProcessed();
+  assert(transfer.retryReady(9101));
+  transfer.statusAttempted(9101);
+  for (int i = 0; i < 24; ++i) transfer.chunkProcessed();
+  assert(!transfer.statusDue(9102));
+  transfer.chunkProcessed();
+  assert(transfer.statusDue(9102));
+  transfer.statusAttempted(9102);
+  assert(!transfer.statusDue(69101));
+  assert(transfer.statusDue(69102));
+
   BatteryGuard battery;
   battery.sample(3350);
   battery.sample(3350);

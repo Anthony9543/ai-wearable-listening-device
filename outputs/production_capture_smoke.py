@@ -8,6 +8,8 @@ import wave
 
 from fastapi.testclient import TestClient
 
+from dashboard import create_app as dashboard_app
+from device_control import SettingsPatch
 from fake_device import Device, TEST_KEY, changed, segment
 from intake import create_app
 from phase1b_test import DEVICE
@@ -35,7 +37,7 @@ def check(root):
         at = datetime.fromtimestamp(start + offset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         audio, raw = segment(name, seq, device=DEVICE, complete=seconds == SECONDS, speech=audio)
         return audio, changed(raw, start_time=at, monotonic_sample_offset=offset * RATE,
-                              segment_seconds=SECONDS, **extra)
+                              segment_seconds=SECONDS, dropped_samples=2040 if group == 0 and seq == 1 else 0, **extra)
 
     with TestClient(create_app(root, {DEVICE: TEST_KEY}), base_url="https://testserver") as client:
         def send(audio, raw, expected=200, code=None):
@@ -50,7 +52,9 @@ def check(root):
         closing = {"dock_id": "later-dock", "dock_started_ms": (start + 1500) * 1000}
         assert report(client, stamp, **opening).status_code == 200
         production = {"firmware_version": "1.3.0", "recorded_while_undocked": True, "uploading": True,
-                      "storage_full": True, "low_battery": True, "queue_count": 22}
+                      "storage_full": True, "low_battery": True, "queue_count": 22,
+                      "segment_source": "default", "unrecovered_count": 2,
+                      "applied_config": SettingsPatch(segment_seconds=60).model_dump()}
         assert report(client, stamp + 1, **closing, **production).status_code == 200
         assert report(client, stamp + 1, **closing, **production).status_code == 200
 
@@ -75,6 +79,7 @@ def check(root):
             for field in ("recorded_while_undocked", "storage_full", "low_battery"):
                 assert status[field] is True
             assert status["uploading"] is False
+            assert status["segment_source"] == "default" and status["unrecovered_count"] == 2
             assert db.execute("SELECT count(*) FROM segments").fetchone()[0] == 22
             assert db.execute("SELECT count(*) FROM recordings").fetchone()[0] == 3
             queue_dock_windows(db, inbox)
@@ -102,9 +107,30 @@ def check(root):
         assert report(client, stamp + 3, **closing).status_code == 200
         with store.connect() as db:
             status = json.loads(db.execute("SELECT payload FROM device_status").fetchone()[0])
-            assert "recorded_while_undocked" not in status and "low_battery" not in status
+            assert not {"recorded_while_undocked", "low_battery", "segment_source", "unrecovered_count"} & status.keys()
+
+    origin = "http://127.0.0.1:8766"
+    with TestClient(dashboard_app(root), base_url=origin) as dashboard:
+        headers = {"Origin": origin, "X-Wearable-Dashboard": "1"}
+        path = f"/api/devices/{DEVICE}/settings"
+        missing = dashboard.put(path, json={"expected_revision": 0, "led_brightness": 70}, headers=headers)
+        assert missing.status_code == 422
+        with store.connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM device_settings").fetchone()[0] == 0
+        response = dashboard.put(path, json={"expected_revision": 0, "led_brightness": 70,
+                                            "segment_seconds": 60}, headers=headers)
+        assert response.status_code == 200 and response.json()["segment_seconds"] == 60
+        assert response.json()["revision"] == 1
+        for recording, warning in (("mic-synthetic-0", (1, 60, 2040)), ("legacy-five-minute", (0, 300, 0))):
+            response = dashboard.get(f"/api/recordings/{DEVICE}/{recording}/transcript")
+            assert response.status_code == 200, response.json()
+            seq, length, dropped = warning
+            assert response.json()["capture_warnings"] == [
+                {"segment_seq": seq, "segment_seconds": length, "dropped_samples": dropped}
+            ]
 
     print("PASS 22 synthetic chunks, strict lengths, receipts, legacy intake, stitching and dock evidence")
+    print("PASS explicit first chunk-length setting and per-chunk capture warnings")
 
 
 if __name__ == "__main__":

@@ -58,9 +58,11 @@ class DeviceStatus(DeviceEnvelope):
     low_battery: bool | None = None
     rssi_dbm: Annotated[int, Field(ge=-127, le=0)] | None
     applied_revision: Offset
+    segment_source: Literal["default", "nvs"] | None = None
     applied_config: SettingsPatch | None = None
     last_error: Annotated[str, Field(pattern=r"^[A-Z0-9_]{1,64}$")] | None = None
     rejected_count: Offset | None = None
+    unrecovered_count: Offset | None = None
     reset_reason: Annotated[str, Field(pattern=r"^[A-Z0-9_]{1,32}$")] | None = None
     reset_count: Offset | None = None
     last_rejected_code: Annotated[str, Field(pattern=r"^[A-Z0-9_]{1,64}$")] | None = None
@@ -98,7 +100,7 @@ def save_status(store, model):
         previous = connection.execute(
             "SELECT sent_ms,payload FROM device_status WHERE device_id=?", (model.device_id,)
         ).fetchone()
-        optional = ("recorded_while_undocked", "uploading", "storage_full", "low_battery")
+        optional = ("recorded_while_undocked", "uploading", "storage_full", "low_battery", "segment_source", "unrecovered_count")
         fields = model.model_dump(exclude={key for key in optional if getattr(model, key) is None})
         if model.dock_id is None and model.dock_started_ms is None:
             del fields["dock_id"], fields["dock_started_ms"]

@@ -39,6 +39,32 @@ constexpr RecoveryPlan recoverBytes(int64_t stored, uint64_t target, uint64_t ma
   return {true, uint64_t(stored) & ~uint64_t(1)};
 }
 
+class DockTransfer {
+ public:
+  bool retryReady(uint32_t now) const { return now - lastFailure_ >= retryDelay_; }
+  void defer(uint32_t now) {
+    lastFailure_ = now;
+    if (!retryDelay_) retryDelay_ = 3000;
+    else retryDelay_ = retryDelay_ < 30000 ? retryDelay_ * 2 : 60000;
+  }
+  void allowNext() { retryDelay_ = 0; }
+  void chunkProcessed() {
+    allowNext();
+    ++chunks_;
+  }
+  bool statusDue(uint32_t now) const { return chunks_ >= 25 || now - lastStatus_ >= 60000; }
+  void statusAttempted(uint32_t now) {
+    lastStatus_ = now;
+    chunks_ = 0;
+  }
+
+ private:
+  uint32_t lastFailure_ = 0;
+  uint32_t retryDelay_ = 0;
+  uint32_t lastStatus_ = 0;
+  unsigned chunks_ = 0;
+};
+
 class BatteryGuard {
  public:
   static constexpr bool validReading(int mv) { return mv >= 2500 && mv <= 4500; }

@@ -383,14 +383,21 @@ bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta
   size_t pcmSent = 0;
   snprintf(uploadError, sizeof uploadError, "UPLOAD_TRANSPORT");
   bool acknowledged = false;
+  uint32_t tlsConnectUs = 0, transferUs = 0;
   if (Config::useTls) {
     PinnedClient client;
     if (Config::tlsPinOnly) client.setInsecure();
     else client.setCACert(Config::serverCertificate);
     client.setHandshakeTimeout(socketTimeoutMs / 1000);
-    if (time(nullptr) >= 1767225600 && client.connect(Config::serverHost, Config::serverPort, socketTimeoutMs)) {
+    const int64_t connectStart = esp_timer_get_time();
+    const bool connected = time(nullptr) >= 1767225600 &&
+                           client.connect(Config::serverHost, Config::serverPort, socketTimeoutMs);
+    tlsConnectUs = esp_timer_get_time() - connectStart;
+    if (connected) {
       if (pinMatches(client)) {
+        const int64_t transferStart = esp_timer_get_time();
         acknowledged = sendMultipart(client, pcm, pcmBytes, sidecar, meta, pcmSent);
+        transferUs = esp_timer_get_time() - transferStart;
       } else {
         Serial.println("TLS pin verification failed. Segment retained.");
       }
@@ -412,6 +419,9 @@ bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta
   Serial.printf("Upload %s: %u/%u PCM bytes, %lu ms, %.1f KiB/s\n", outcome,
                 static_cast<unsigned>(pcmSent), static_cast<unsigned>(pcmBytes),
                 static_cast<unsigned long>(elapsed), (1000.0 / 1024.0) * pcmSent / elapsed);
+  if (traceBench && Config::useTls)
+    Serial.printf("Upload phases: TCP+TLS connect=%lu us, send through receipt=%lu us\n",
+                  (unsigned long)tlsConnectUs, (unsigned long)transferUs);
   Serial.printf("Upload stack watermark=%lu min_heap=%lu\n",
                 (unsigned long)uxTaskGetStackHighWaterMark(nullptr), (unsigned long)ESP.getMinFreeHeap());
   return acknowledged;

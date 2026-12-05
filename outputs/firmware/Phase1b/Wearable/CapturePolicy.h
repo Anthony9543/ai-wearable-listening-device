@@ -5,11 +5,11 @@
 namespace CapturePolicy {
 constexpr unsigned productionChunkSeconds = 60;
 constexpr unsigned recordingGroupSeconds = 600;
-constexpr uint32_t dockAssertMs = 300;
+constexpr uint32_t dockAssertMs = 2000;
 constexpr uint64_t sdReserveBytes = 256 * 1024;
 
-constexpr bool dockConfirmed(bool signal, uint32_t now, uint32_t activeSince) {
-  return signal && now - activeSince >= dockAssertMs;
+constexpr bool dockConfirmed(bool signal, uint32_t now, uint32_t activeSince, uint32_t delay = dockAssertMs) {
+  return signal && now - activeSince >= delay;
 }
 
 constexpr bool canStart(bool dockActive, bool dockReleased, bool blocked, bool enabled) {
@@ -42,6 +42,7 @@ constexpr RecoveryPlan recoverBytes(int64_t stored, uint64_t target, uint64_t ma
 class DockTransfer {
  public:
   bool retryReady(uint32_t now) const { return now - lastFailure_ >= retryDelay_; }
+  uint32_t retryDelay() const { return retryDelay_; }
   void defer(uint32_t now) {
     lastFailure_ = now;
     if (!retryDelay_) retryDelay_ = 3000;

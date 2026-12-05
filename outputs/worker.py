@@ -1,5 +1,6 @@
 """Stitch and transcribe recordings from the independent intake queue."""
 import argparse
+import ctypes
 from contextlib import contextmanager
 import json
 import logging
@@ -16,6 +17,14 @@ from speech_filter import analyze, assemble
 from moments import load_rules, select_moments
 
 LOG = logging.getLogger("wearable.worker")
+
+
+def lower_worker_priority():
+    kernel = ctypes.windll.kernel32
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    if not kernel.SetPriorityClass(kernel.GetCurrentProcess(), 0x4000):
+        LOG.warning("Could not set below-normal transcription process priority")
 
 
 @contextmanager
@@ -113,7 +122,7 @@ def load_model(model_dir, cpu_threads, device="cpu"):
 
     return WhisperModel(
         str(model_dir), device=device, compute_type="float16" if device == "cuda" else "int8", cpu_threads=cpu_threads,
-        local_files_only=True,
+        local_files_only=True, num_workers=1,
     )
 
 
@@ -281,6 +290,7 @@ def run_worker():
     except (OSError, ValueError, TypeError, KeyError) as exc:
         parser.error(f"Invalid moment rules: {exc}")
     logging.basicConfig(level=logging.INFO)
+    lower_worker_priority()
     labeler = None
     if args.adapt_confirmed_speaker and not args.speaker_labels:
         parser.error("--adapt-confirmed-speaker requires --speaker-labels")

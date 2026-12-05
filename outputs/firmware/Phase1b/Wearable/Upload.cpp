@@ -137,7 +137,7 @@ bool readLine(Client &client, String &line, uint32_t startedAt) {
   return false;
 }
 
-bool readJsonResponse(Client &client, JsonDocument &document, int &status) {
+bool readJsonResponse(Client &client, JsonDocument &document, int &status, bool *peerClose = nullptr) {
   const uint32_t start = millis();
   String line;
   if (!readLine(client, line, start) || !line.startsWith("HTTP/1.1 ")) return false;
@@ -147,6 +147,7 @@ bool readJsonResponse(Client &client, JsonDocument &document, int &status) {
     if (headers == 32 || !readLine(client, line, start)) return false;
     if (!line.length()) break;
     line.toLowerCase();
+    if (peerClose && line.startsWith("connection:") && line.indexOf("close") >= 0) *peerClose = true;
     if (line.startsWith("content-length:")) {
       if (length) return false;
       String value = line.substring(strlen("content-length:"));
@@ -170,10 +171,12 @@ bool readJsonResponse(Client &client, JsonDocument &document, int &status) {
   return !deserializeJson(document, body);
 }
 
-bool receiptMatches(Client &client, JsonDocument &meta, size_t pcmBytes) {
+bool receiptMatches(Client &client, JsonDocument &meta, size_t pcmBytes, bool *reuse = nullptr) {
   JsonDocument ack;
   int status = 0;
-  const bool parsed = readJsonResponse(client, ack, status);
+  bool peerClose = false;
+  const bool parsed = readJsonResponse(client, ack, status, &peerClose);
+  if (reuse) *reuse = parsed && status == 200 && !peerClose;
   if (!parsed || (status != 200 && status != 410)) {
     const char *code = ack["error"]["code"] | "UPLOAD_RECEIPT_MISSING";
     snprintf(uploadError, sizeof uploadError, "%s", code);
@@ -201,7 +204,7 @@ bool receiptMatches(Client &client, JsonDocument &meta, size_t pcmBytes) {
 }
 
 bool sendMultipart(Client &client, FILE *pcm, size_t pcmBytes, const String &sidecar, JsonDocument &meta,
-                   size_t &pcmSent) {
+                   size_t &pcmSent, bool *reuse = nullptr) {
   const String boundary = "wearable-" + randomHex();
   const String first = "--" + boundary +
       "\r\nContent-Disposition: form-data; name=\"metadata\"; filename=\"segment.json\"\r\n"
@@ -212,7 +215,7 @@ bool sendMultipart(Client &client, FILE *pcm, size_t pcmBytes, const String &sid
   const String last = "\r\n--" + boundary + "--\r\n";
   const size_t total = first.length() + sidecar.length() + second.length() + last.length() + pcmBytes;
   String header = String("POST ") + endpoint + " HTTP/1.1\r\nHost: " + Config::serverHost + ":" +
-                  String(Config::serverPort) + "\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=" +
+                  String(Config::serverPort) + "\r\nConnection: " + (reuse ? "keep-alive" : "close") + "\r\nContent-Type: multipart/form-data; boundary=" +
                   boundary + "\r\nContent-Length: " + String(total) + "\r\n";
   header += "X-Wearable-Device: ";
   header += meta["device_id"].as<const char *>();
@@ -227,7 +230,7 @@ bool sendMultipart(Client &client, FILE *pcm, size_t pcmBytes, const String &sid
   if (!writeString(client, header + "\r\n") ||
       !writeString(client, first) || !writeString(client, sidecar) || !writeString(client, second))
     return client.available() && receiptMatches(client, meta, pcmBytes);
-  static uint8_t buffer[2048];
+  static uint8_t buffer[16384];
   for (size_t remaining = pcmBytes; remaining; ) {
     feedLoopWatchdog();
     if (client.available()) return receiptMatches(client, meta, pcmBytes);
@@ -237,7 +240,7 @@ bool sendMultipart(Client &client, FILE *pcm, size_t pcmBytes, const String &sid
       return client.available() && receiptMatches(client, meta, pcmBytes);
     remaining -= chunk;
   }
-  return writeString(client, last) && receiptMatches(client, meta, pcmBytes);
+  return writeString(client, last) && receiptMatches(client, meta, pcmBytes, reuse);
 }
 }
 
@@ -265,16 +268,18 @@ bool validSecurityConfig() {
 bool syncPinnedClock() {
   if (!dockPresent() || !Config::useTls) return false;
   IPAddress address;
-  if (traceBench) {
+  if (WiFi.status() == WL_CONNECTED) {
     const auto wifi = WiFi.status();
-    Serial.printf("Clock sync: Wi-Fi connected=%s status=%d IP=%s RSSI=%ld dBm GET https://%s:%u/v1/time\n",
+    if (traceBench) Serial.printf("Clock sync: Wi-Fi connected=%s status=%d IP=%s RSSI=%ld dBm GET https://%s:%u/v1/time\n",
                   wifi == WL_CONNECTED ? "yes" : "no", wifi, WiFi.localIP().toString().c_str(),
                   (long)WiFi.RSSI(), Config::serverHost, Config::serverPort);
-    if (wifi != WL_CONNECTED) return false;
     if (!address.fromString(Config::serverHost) && !WiFi.hostByName(Config::serverHost, address)) {
       Serial.println("Clock sync: DNS lookup failed.");
       return false;
     }
+  } else {
+    Serial.println("Clock sync: Wi-Fi disconnected before DNS.");
+    return false;
   }
   PinnedClient client;
   // Bootstrap only on a fresh clock. The exact certificate pin authenticates
@@ -282,26 +287,19 @@ bool syncPinnedClock() {
   client.setInsecure();
   client.setHandshakeTimeout(socketTimeoutMs / 1000);
   const uint32_t started = millis();
-  const bool connected = traceBench ? client.connect(address, Config::serverPort, socketTimeoutMs)
-                                    : client.connect(Config::serverHost, Config::serverPort, socketTimeoutMs);
-  if (!connected) {
-    if (traceBench) {
-      char detail[128]{};
-      const int error = client.lastError(detail, sizeof detail);
-      Serial.printf("Clock sync: TLS socket connect failed after %lu ms, code=%d (%s)\n",
-                    (unsigned long)(millis() - started), error, detail);
-      if (dockPresent()) {
-        NetworkClient probe;
-        Serial.println(probe.connect(address, Config::serverPort, socketTimeoutMs)
-                       ? "Clock sync: separate TCP probe succeeded; inspect TLS error above."
-                       : "Clock sync: separate TCP probe failed; check LAN reachability and firewall.");
-        probe.stop();
-      }
-    }
+  if (!client.connect(address, Config::serverPort, socketTimeoutMs)) {
+    char detail[128]{};
+    const int error = client.lastError(detail, sizeof detail);
+    client.stop();
+    NetworkClient probe;
+    const bool tcp = dockPresent() && probe.connect(address, Config::serverPort, socketTimeoutMs);
+    probe.stop();
+    Serial.printf("Clock sync: %s failed after %lu ms, error=%d\n",
+                  tcp ? "TLS handshake" : "TCP connect", (unsigned long)(millis() - started), error);
     return false;
   }
   if (!pinMatches(client)) {
-    if (traceBench) Serial.println("Clock sync: peer certificate pin check failed.");
+    Serial.println("Clock sync: peer certificate pin check failed.");
     return false;
   }
   const String request = String("GET /v1/time HTTP/1.1\r\nHost: ") + Config::serverHost +
@@ -309,20 +307,26 @@ bool syncPinnedClock() {
   JsonDocument response;
   int status = 0;
   if (!writeString(client, request)) {
-    if (traceBench) Serial.println("Clock sync: HTTP request write failed or dock released.");
+    Serial.println("Clock sync: HTTP write interrupted.");
     return false;
   }
   const bool validResponse = readJsonResponse(client, response, status);
   if (traceBench) Serial.printf("Clock sync: HTTP status=%d valid_json=%s\n", status, validResponse ? "yes" : "no");
-  if (!validResponse || status != 200 || !dockPresent()) return false;
-  const int64_t epoch = response["unix_time"] | int64_t{0};
-  if (epoch < 1767225600 || epoch >= 4102444800) {
-    if (traceBench) Serial.println("Clock sync: missing or out-of-range unix_time.");
+  if (!validResponse || status != 200 || !dockPresent()) {
+    Serial.printf("Clock sync: invalid HTTP response or interrupted dock (status=%d).\n", status);
     return false;
   }
+  const int64_t epoch = response["unix_time"] | int64_t{0};
+  if (epoch < 1767225600 || epoch >= 4102444800) {
+    Serial.println("Clock sync: missing or out-of-range unix_time.");
+    return false;
+  }
+  const time_t previous = time(nullptr);
+  if (previous >= 1767225600)
+    Serial.printf("Clock sync: wall clock adjustment=%lld s\n", (long long)(epoch - previous));
   const timeval now{static_cast<time_t>(epoch), 0};
   const bool synced = settimeofday(&now, nullptr) == 0;
-  if (traceBench) Serial.println(synced ? "Clock sync: OK." : "Clock sync: settimeofday failed.");
+  Serial.println(synced ? "Clock sync: OK." : "Clock sync: settimeofday failed.");
   return synced;
 }
 
@@ -374,6 +378,28 @@ const char *terminalUploadRejection() {
   return terminalError;
 }
 
+namespace {
+PinnedClient drainClient;
+bool drainConnected = false;
+uint64_t drainBytes = 0;
+uint32_t drainStarted = 0;
+}
+
+void closeUploadConnection() {
+  if (drainConnected) drainClient.stop();
+  drainConnected = false;
+}
+
+void resetDrainThroughput() {
+  closeUploadConnection();
+  drainBytes = 0;
+}
+
+unsigned drainThroughput() {
+  if (!drainBytes) return 0;
+  return drainBytes * 1000 / 1024 / max(1UL, millis() - drainStarted);
+}
+
 bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta, size_t pcmBytes) {
   terminalError = nullptr;
   if (!dockPresent()) return false;
@@ -384,25 +410,30 @@ bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta
   snprintf(uploadError, sizeof uploadError, "UPLOAD_TRANSPORT");
   bool acknowledged = false;
   uint32_t tlsConnectUs = 0, transferUs = 0;
+  if (!drainBytes) drainStarted = startedAt;
+  bool reused = false;
   if (Config::useTls) {
-    PinnedClient client;
-    if (Config::tlsPinOnly) client.setInsecure();
-    else client.setCACert(Config::serverCertificate);
-    client.setHandshakeTimeout(socketTimeoutMs / 1000);
-    const int64_t connectStart = esp_timer_get_time();
-    const bool connected = time(nullptr) >= 1767225600 &&
-                           client.connect(Config::serverHost, Config::serverPort, socketTimeoutMs);
-    tlsConnectUs = esp_timer_get_time() - connectStart;
-    if (connected) {
-      if (pinMatches(client)) {
-        const int64_t transferStart = esp_timer_get_time();
-        acknowledged = sendMultipart(client, pcm, pcmBytes, sidecar, meta, pcmSent);
-        transferUs = esp_timer_get_time() - transferStart;
-      } else {
-        Serial.println("TLS pin verification failed. Segment retained.");
-      }
+    reused = drainConnected && drainClient.connected();
+    if (!reused) {
+      closeUploadConnection();
+      if (Config::tlsPinOnly) drainClient.setInsecure();
+      else drainClient.setCACert(Config::serverCertificate);
+      drainClient.setHandshakeTimeout(socketTimeoutMs / 1000);
+      const int64_t connectStart = esp_timer_get_time();
+      const bool connected = time(nullptr) >= 1767225600 &&
+                             drainClient.connect(Config::serverHost, Config::serverPort, socketTimeoutMs);
+      tlsConnectUs = esp_timer_get_time() - connectStart;
+      drainConnected = connected && pinMatches(drainClient);
+      if (!drainConnected) drainClient.stop();
+      if (connected && !drainConnected) Serial.println("TLS pin verification failed. Segment retained.");
     }
-    client.stop();
+    if (drainConnected) {
+      bool reuse = false;
+      const int64_t transferStart = esp_timer_get_time();
+      acknowledged = sendMultipart(drainClient, pcm, pcmBytes, sidecar, meta, pcmSent, &reuse);
+      transferUs = esp_timer_get_time() - transferStart;
+      if (!acknowledged || !reuse || !dockPresent()) closeUploadConnection();
+    }
   } else {
     NetworkClient client;
     if (client.connect(Config::serverHost, Config::serverPort, socketTimeoutMs)) {
@@ -412,13 +443,16 @@ bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta
   }
   fclose(pcm);
   acknowledged = acknowledged && dockPresent();
-  if (acknowledged) uploadError[0] = '\0';
+  if (acknowledged) {
+    uploadError[0] = '\0';
+    drainBytes += pcmSent;
+  }
   else if (!dockPresent()) snprintf(uploadError, sizeof uploadError, "DOCK_RELEASED");
   const uint32_t elapsed = max(millis() - startedAt, 1UL);
   const char *outcome = acknowledged ? "acknowledged" : (dockPresent() ? "failed" : "dock lost");
-  Serial.printf("Upload %s: %u/%u PCM bytes, %lu ms, %.1f KiB/s\n", outcome,
+  Serial.printf("Upload %s: %u/%u PCM bytes, %lu ms, %.1f KiB/s, reused=%s\n", outcome,
                 static_cast<unsigned>(pcmSent), static_cast<unsigned>(pcmBytes),
-                static_cast<unsigned long>(elapsed), (1000.0 / 1024.0) * pcmSent / elapsed);
+                static_cast<unsigned long>(elapsed), (1000.0 / 1024.0) * pcmSent / elapsed, reused ? "yes" : "no");
   if (traceBench && Config::useTls)
     Serial.printf("Upload phases: TCP+TLS connect=%lu us, send through receipt=%lu us\n",
                   (unsigned long)tlsConnectUs, (unsigned long)transferUs);

@@ -1,5 +1,6 @@
 """Windows LAN intake. Run as a process separate from worker.py."""
 import argparse
+import asyncio
 from contextlib import redirect_stderr
 import hmac
 from ipaddress import ip_address
@@ -88,6 +89,7 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
     store = Store(data_dir)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     register_routes(app, store, keys)
+    active_uploads = 0
 
     def log_failure(device, code):
         with store.connect() as connection:
@@ -100,7 +102,8 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
                 await run_in_threadpool(log_failure, getattr(request.state, "device_id", None), exc.code)
             except sqlite3.Error:
                 LOG.warning("Could not persist intake failure event")
-        return JSONResponse({"error": {"code": exc.code, "message": str(exc)}}, status_code=exc.status)
+        return JSONResponse({"error": {"code": exc.code, "message": str(exc)}}, status_code=exc.status,
+                            headers={"Connection": "close"} if exc.code in ("UPLOAD_READ_TIMEOUT", "CLIENT_DISCONNECT") else None)
 
     @app.get("/healthz")
     async def health():
@@ -132,6 +135,10 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
         if length is not None and (len(length) > 10 or int(length) > MAX_BODY):
             raise Rejected(413, "UPLOAD_TOO_LARGE", "Upload exceeds the body limit")
 
+        nonlocal active_uploads
+        started = time.perf_counter()
+        first_byte = body_end = None
+        outcome = "error"
         received = 0
         too_large = False
         tail = b""
@@ -139,20 +146,32 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
         tail_size = len(closing_boundary) + 2
 
         async def limited_receive():
-            nonlocal received, too_large, tail
-            message = await request.receive()
+            nonlocal received, too_large, tail, first_byte, body_end, outcome
+            budget = min(15, max(0, 600 - (time.perf_counter() - started)))
+            try:
+                message = await asyncio.wait_for(request.receive(), timeout=budget)
+            except TimeoutError:
+                outcome = "server_read_timeout"
+                raise MultiPartException("Upload read timed out") from None
+            if message["type"] == "http.disconnect":
+                outcome = "client_disconnect"
+                raise MultiPartException("Client disconnected")
             chunk = message.get("body", b"")
+            if chunk and first_byte is None:
+                first_byte = time.perf_counter()
             received += len(chunk)
             if received > MAX_BODY:
                 too_large = True
                 raise MultiPartException("Upload exceeds the body limit")
             tail = (tail + chunk[-tail_size:])[-tail_size:]
             if message["type"] == "http.request" and not message.get("more_body"):
+                body_end = time.perf_counter()
                 if not tail.endswith((closing_boundary, closing_boundary + b"\r\n")):
                     raise MultiPartException("Missing closing multipart boundary")
             return message
 
         limited = Request(request.scope, receive=limited_receive)
+        active_uploads += 1
         try:
             async with limited.form(max_files=2, max_fields=0, max_part_size=MAX_METADATA) as form:
                 fields = form.multi_items()
@@ -169,14 +188,35 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
             result = await run_in_threadpool(
                 verify_and_store, store, keys, signed, raw, audio, request.state, declared
             )
-            return JSONResponse(result, status_code=410) if result["status"] == "deleted" else result
+            outcome = result["status"]
+            return JSONResponse(result, status_code=410) if outcome == "deleted" else result
+        except Rejected as exc:
+            outcome = exc.code
+            raise
         except (HTTPException, MultipartParseError, MultiPartException) as exc:
+            if outcome == "server_read_timeout":
+                raise Rejected(408, "UPLOAD_READ_TIMEOUT", "Intake timed out waiting for the upload body") from exc
+            if outcome == "client_disconnect":
+                raise Rejected(499, "CLIENT_DISCONNECT", "Client interrupted the upload body") from exc
             if too_large:
                 raise Rejected(413, "UPLOAD_TOO_LARGE", "Upload exceeds the body limit") from exc
             raise Rejected(400, "INVALID_MULTIPART", "Multipart body could not be parsed") from exc
         except (OSError, sqlite3.Error) as exc:
+            outcome = "storage_failure"
             LOG.error("Storage failure (%s)", type(exc).__name__)
             raise Rejected(503, "STORAGE_UNAVAILABLE", "Storage did not commit the segment. Retry later.") from exc
+
+        finally:
+            finished = time.perf_counter()
+            receive_end = body_end or finished
+            server_state = getattr(app.state, "server_state", None)
+            LOG.info("Upload outcome=%s body_bytes=%d first_byte_ms=%s receive_KiB_s=%.1f "
+                     "post_receive_ms=%.1f active_uploads=%d open_connections=%s",
+                     outcome, received, round((first_byte - started) * 1000, 1) if first_byte else "-",
+                     received / 1024 / max(.001, receive_end - started),
+                     (finished - receive_end) * 1000, active_uploads,
+                     len(server_state.connections) if server_state is not None else "-")
+            active_uploads -= 1
 
     return app
 
@@ -211,12 +251,16 @@ def main():
         print(time.strftime("[%Y-%m-%d %H:%M:%S %z] Intake launch"), file=log)
         try:
             keys = load_keys(args.hmac_keys) if args.hmac else None
-            uvicorn.run(
-                create_app(args.data_dir, keys, allow_legacy_signed_upload=args.allow_legacy_signed_upload),
+            logging.basicConfig(level=logging.INFO, stream=log)
+            app = create_app(args.data_dir, keys, allow_legacy_signed_upload=args.allow_legacy_signed_upload)
+            server = uvicorn.Server(uvicorn.Config(
+                app,
                 host=args.host, port=args.port,
                 ssl_certfile=args.tls_cert, ssl_keyfile=args.tls_key, access_log=False,
-                proxy_headers=False, limit_concurrency=12,
-            )
+                proxy_headers=False, limit_concurrency=12, timeout_keep_alive=15,
+            ))
+            app.state.server_state = server.server_state
+            server.run()
         except Exception:
             traceback.print_exc(file=log)
             raise

@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$WifiSsid,
     [string]$ServerIp = '192.168.50.215',
-    [ValidateSet(8,20,28,34,44,52,60,68,74,76,78)][int]$WifiTxPowerQuarterDbm = 44,
+    [ValidateSet(8,20,28,34,44,52,60,68,74,76,78)][int]$WifiTxPowerQuarterDbm = 78,
     [switch]$Phase1b,
     [switch]$TlsPinOnly,
     [switch]$DockActiveHigh,

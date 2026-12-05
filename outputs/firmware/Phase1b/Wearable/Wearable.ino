@@ -50,7 +50,10 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #define WEARABLE_BATTERY_SENSE 0
 #endif
 #ifndef DOCK_RELEASE_DEBOUNCE_MS
-#define DOCK_RELEASE_DEBOUNCE_MS 75
+#define DOCK_RELEASE_DEBOUNCE_MS 2000
+#endif
+#ifndef DOCK_ASSERT_DEBOUNCE_MS
+#define DOCK_ASSERT_DEBOUNCE_MS 2000
 #endif
 
 namespace {
@@ -85,12 +88,12 @@ static_assert((micDmaDescriptors - 1) * micDmaFrames * 1000 / sampleRate >= 2000
               "Microphone DMA must hold at least two seconds with one descriptor in flight");
 constexpr size_t fullBytes = sampleRate * sampleBytes * 300;
 constexpr int batteryPin = 5;
-constexpr char firmwareVersion[] = "1.3.0";
+constexpr char firmwareVersion[] = "1.4.0";
 constexpr size_t blockBytes = 512;
 constexpr unsigned maxBookmarks = 128;
 constexpr uint32_t flushIntervalMs = 5000;
 constexpr uint32_t releaseDebounceUs = DOCK_RELEASE_DEBOUNCE_MS * 1000;
-static_assert(DOCK_RELEASE_DEBOUNCE_MS >= 50 && DOCK_RELEASE_DEBOUNCE_MS <= 100, "Dock debounce must be 50–100 ms");
+static_assert(DOCK_RELEASE_DEBOUNCE_MS >= 50 && DOCK_RELEASE_DEBOUNCE_MS <= 5000, "Dock release debounce must be 50–5000 ms");
 constexpr uint32_t wifiRetryMs = 15000;
 static_assert(Config::statusLedPin == 4, "Use the external D3/GPIO4 LED. GPIO21 is SD chip select.");
 
@@ -137,6 +140,9 @@ bool statusSent = false;
 bool drainEndReported = false;
 bool draining = false;
 bool settingsFetched = false;
+bool initialSettingsAttempted = false;
+unsigned wifiAttempts = 0;
+std::atomic<unsigned> disconnectReason{0};
 bool batterySampled = false;
 int batteryAdcMv = 0;
 int batteryMv = 0;
@@ -1058,6 +1064,7 @@ bool sendDeviceStatus(int queued) {
   }
   report["recording_enabled"] = deviceSettings.enabled && !recordingPaused;
   report["recording_active"] = capturing;
+  report["drain_kib_s"] = drainThroughput();
   report["recorded_while_undocked"] = recordedThisWear;
   report["storage_full"] = storageFull || storageStoppedThisWear;
   if (batterySense && (batteryGuard.low() || CapturePolicy::BatteryGuard::validReading(undockedMv)))
@@ -1106,7 +1113,16 @@ bool fetchDeviceSettings() {
   preferences.end();
   if (!stored) return false;
   if (next.enabled != deviceSettings.enabled) recordingPaused = false;
+  const bool txChanged = next.tx != deviceSettings.tx;
   deviceSettings = next;
+  if (txChanged && !usbBench && WiFi.status() == WL_CONNECTED) {
+    if (WiFi.setTxPower(static_cast<wifi_power_t>(deviceSettings.tx))) {
+      effectiveTxQuarterDbm = static_cast<int>(WiFi.getTxPower());
+      Serial.printf("Updated Wi-Fi TX limit %.2f dBm on this dock.\n", effectiveTxQuarterDbm / 4.0);
+    } else {
+      Serial.println("Updated Wi-Fi TX limit will apply at the next association.");
+    }
+  }
   settingsFromNvs = true;
   brightness.store(next.led);
   return true;
@@ -1120,7 +1136,7 @@ void dockTick() {
     lastNetworkAction = now - wifiRetryMs;
     statusSent = drainEndReported = draining = settingsFetched = batterySampled = false;
     dockTransfer = {};
-    clockRefreshedThisDock = false;
+    clockRefreshedThisDock = initialSettingsAttempted = false;
   }
   if (radioSleepUntil) return;
   if (!stationRequested) {
@@ -1139,23 +1155,29 @@ void dockTick() {
     }
     return;
   }
+  if (const unsigned reason = disconnectReason.exchange(0))
+    if (stationRequested) Serial.printf("Wi-Fi disconnected reason=%u attempt=%u\n", reason, wifiAttempts);
   if (WiFi.status() != WL_CONNECTED) {
+    if (wifiWasConnected) closeUploadConnection();
     if (!wifiJoinAttempted || now - lastNetworkAction >= wifiRetryMs) {
       if (wifiJoinAttempted) uploadFault = true;
       wifiJoinAttempted = true;
       lastNetworkAction = now;
       WiFi.setAutoReconnect(false);
+      WiFi.setSleep(false);
       const unsigned txPower = usbBench ? BENCH_WIFI_TX_QUARTER_DBM : deviceSettings.tx;
       if (!WiFi.setTxPower(static_cast<wifi_power_t>(txPower))) {
         uploadFault = true;
         Serial.println("Could not set Wi-Fi TX power; Wi-Fi join deferred.");
         return;
       }
-      Serial.printf("Wi-Fi TX limit %.2f dBm (driver reports %.2f dBm)\n",
-                    txPower / 4.0, static_cast<int>(WiFi.getTxPower()) / 4.0);
+      if (effectiveTxQuarterDbm != static_cast<int>(WiFi.getTxPower()))
+        Serial.printf("Wi-Fi TX limit %.2f dBm (driver reports %.2f dBm)\n",
+                      txPower / 4.0, static_cast<int>(WiFi.getTxPower()) / 4.0);
       effectiveTxQuarterDbm = static_cast<int>(WiFi.getTxPower());
       if (usbBench) Serial.printf("Wi-Fi join: connected=no status=%d\n", WiFi.status());
       if (!dockPresent()) return;
+      Serial.printf("Wi-Fi connect attempt=%u\n", ++wifiAttempts);
       WiFi.begin(Config::wifiSsid, Config::wifiPassword);
     }
     wifiWasConnected = false;
@@ -1163,6 +1185,7 @@ void dockTick() {
   }
   if (!wifiWasConnected) {
     wifiWasConnected = true;
+    Serial.printf("Wi-Fi got IP: attempt=%u elapsed=%lu ms\n", wifiAttempts, (unsigned long)(now - lastNetworkAction));
     uploadFault = false;
   }
   const bool retryReady = dockTransfer.retryReady(now);
@@ -1175,11 +1198,16 @@ void dockTick() {
       dockTransfer.allowNext();
     } else if (dockPresent()) {
       dockTransfer.defer(millis());
-      Serial.println("Pinned clock sync failed; uploads deferred.");
+      Serial.printf("Pinned clock sync failed; retry in %lu ms.\n", (unsigned long)dockTransfer.retryDelay());
     }
     return;
   }
 
+  if (Config::useTls && !initialSettingsAttempted) {
+    initialSettingsAttempted = true;
+    if (!fetchDeviceSettings()) Serial.println("Dock-start settings fetch failed; drain will continue.");
+    return;
+  }
   const bool periodicStatus = Config::useTls && draining && dockTransfer.statusDue(now);
   if (!retryReady && !periodicStatus) return;
 
@@ -1233,6 +1261,8 @@ void dockTick() {
     }
   }
   uploadFault = false;
+  closeUploadConnection();
+  WiFi.setSleep(true);
   WiFi.mode(WIFI_OFF);
   stationRequested = wifiJoinAttempted = wifiWasConnected = false;
   radioSleepUntil = millis() + 5 * 60 * 1000;
@@ -1300,6 +1330,9 @@ void setup() {
   if (!usbBench && Config::chgPin >= 0) pinMode(Config::chgPin, Config::chgActiveLow ? INPUT_PULLUP : INPUT_PULLDOWN);
   attachInterrupt(digitalPinToInterrupt(Config::dockPin), dockEdge, CHANGE);
   if (Config::bookmarkPin >= 0) pinMode(Config::bookmarkPin, INPUT_PULLUP);
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    disconnectReason.store(info.wifi_sta_disconnected.reason);
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF);
   setCpuFrequencyMhz(80);
@@ -1372,6 +1405,8 @@ void loop() {
   readBenchDockCommand();
   const bool signal = dockSignalActive();
   if (docked && (stableDockRelease() || dockInterrupted)) {
+    closeUploadConnection();
+    WiFi.setSleep(true);
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     docked = false;
@@ -1394,7 +1429,7 @@ void loop() {
       waitingToDock = true;
       dockActiveSince = millis();
     }
-    if (CapturePolicy::dockConfirmed(signal, millis(), dockActiveSince) && dockPresent()) {
+    if (CapturePolicy::dockConfirmed(signal, millis(), dockActiveSince, DOCK_ASSERT_DEBOUNCE_MS) && dockPresent()) {
       stopCapture();
       setCpuFrequencyMhz(160);
       docked = true;
@@ -1411,6 +1446,9 @@ void loop() {
       batteryAdcMv = batteryMv = 0;
       lastNetworkAction = millis() - wifiRetryMs;
       dockTransfer = {};
+      resetDrainThroughput();
+      initialSettingsAttempted = false;
+      wifiAttempts = 0;
       Serial.println("Docked.");
     }
   } else if (!signal) {

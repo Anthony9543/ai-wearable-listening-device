@@ -4,10 +4,11 @@
 
 int main() {
   using namespace CapturePolicy;
-  static_assert(!dockConfirmed(true, 399, 100));
-  static_assert(dockConfirmed(true, 400, 100));
-  static_assert(!dockConfirmed(false, 400, 100));
-  static_assert(dockConfirmed(true, 100, UINT32_MAX - 199));
+  static_assert(!dockConfirmed(true, 2099, 100));
+  static_assert(dockConfirmed(true, 2100, 100));
+  static_assert(!dockConfirmed(false, 2100, 100));
+  static_assert(dockConfirmed(true, 100, UINT32_MAX - 1899));
+  static_assert(!dockConfirmed(true, 2099, 2050));
   static_assert(canStart(false, true, false, true));
   static_assert(!canStart(false, false, false, true));
   static_assert(!canStart(true, true, false, true));

@@ -11,5 +11,8 @@ const char *lastUploadError();
 const char *terminalUploadRejection();
 void feedLoopWatchdog();
 bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta, size_t pcmBytes);
+void closeUploadConnection();
+void resetDrainThroughput();
+unsigned drainThroughput();
 bool dockPresent();
 

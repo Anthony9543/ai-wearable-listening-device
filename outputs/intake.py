@@ -1,5 +1,6 @@
 """Windows LAN intake. Run as a process separate from worker.py."""
 import argparse
+from contextlib import redirect_stderr
 import hmac
 from ipaddress import ip_address
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+import traceback
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -200,13 +202,21 @@ def main():
         loopback = args.host.casefold() == "localhost"
     if not loopback and not (args.tls_cert and args.hmac) and not args.insecure_bench:
         parser.error("LAN intake requires TLS and HMAC. Use --insecure-bench only for synthetic testing.")
-    keys = load_keys(args.hmac_keys) if args.hmac else None
-    uvicorn.run(
-        create_app(args.data_dir, keys, allow_legacy_signed_upload=args.allow_legacy_signed_upload),
-        host=args.host, port=args.port,
-        ssl_certfile=args.tls_cert, ssl_keyfile=args.tls_key, access_log=False,
-        proxy_headers=False, limit_concurrency=12,
-    )
+    args.data_dir.mkdir(parents=True, exist_ok=True)
+    with (args.data_dir / "intake-startup.log").open("a", buffering=1, encoding="utf-8",
+                                                   errors="backslashreplace") as log, redirect_stderr(log):
+        print(time.strftime("[%Y-%m-%d %H:%M:%S %z] Intake launch"), file=log)
+        try:
+            keys = load_keys(args.hmac_keys) if args.hmac else None
+            uvicorn.run(
+                create_app(args.data_dir, keys, allow_legacy_signed_upload=args.allow_legacy_signed_upload),
+                host=args.host, port=args.port,
+                ssl_certfile=args.tls_cert, ssl_keyfile=args.tls_key, access_log=False,
+                proxy_headers=False, limit_concurrency=12,
+            )
+        except Exception:
+            traceback.print_exc(file=log)
+            raise
 
 
 if __name__ == "__main__":

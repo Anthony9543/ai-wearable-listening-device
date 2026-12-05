@@ -19,6 +19,19 @@ class SpeechFilterTest(unittest.TestCase):
                          ("speech", [[250, 750]], 500))
         self.assertEqual(padded([[250, 750], [900, 1000]], 16000, 250), [[0, 16000]])
 
+    def test_quiet_skips_asr_and_detector_failure_opens(self):
+        class ModelMustNotRun:
+            def transcribe(self, *args, **kwargs):
+                raise AssertionError("No-speech chunks must skip transcription")
+
+        self.assertEqual(analyze(ModelMustNotRun(), bytes(32000), 50)[5], "no_speech")
+
+        def broken(*_):
+            raise RuntimeError("synthetic failure")
+
+        result = detect(np.zeros(16000, dtype=np.float32), detector=broken)
+        self.assertEqual(result, ("error", [], None))
+
     def test_fail_open(self):
         class Model:
             def transcribe(self, audio, **options):
@@ -32,4 +45,3 @@ class SpeechFilterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

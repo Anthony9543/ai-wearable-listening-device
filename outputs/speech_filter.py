@@ -95,4 +95,3 @@ def assemble(segments, analyses):
         offset += duration
     return {"engine": "faster-whisper", "language": language,
             "utterances": utterances, "speech_gaps": [g for g in gaps if g[1] - g[0] >= 3]}
-

@@ -1,6 +1,6 @@
 """Prepare local, evidence-linked review items from completed transcripts."""
 import argparse
-from contextlib import closing
+from contextlib import closing, ExitStack
 import json
 import logging
 from pathlib import Path
@@ -225,7 +225,12 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, filename=args.log, encoding="utf-8")
     from worker import single_worker
-    with single_worker(args.data_dir / "after-dock.lock"):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(single_worker(args.data_dir / "after-dock.lock"))
+        except (OSError, SystemExit):
+            LOG.exception("Could not acquire after-dock.lock during startup")
+            raise
         LOG.info("After-dock review worker ready")
         while True:
             try:

@@ -201,7 +201,7 @@ def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None
         return True
 
 
-def main():
+def run_worker():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--model-dir", type=Path, help="Local faster-whisper model. Omit for stub mode")
@@ -260,6 +260,18 @@ def main():
                 if args.once:
                     break
             time.sleep(1)
+
+
+def main():
+    try:
+        run_worker()
+    except SystemExit as exc:
+        if exc.code:
+            LOG.error("Worker exited with %s", exc)
+        raise
+    except Exception:
+        LOG.exception("Worker failed")
+        raise
 
 
 if __name__ == "__main__":

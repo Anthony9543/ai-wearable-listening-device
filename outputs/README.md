@@ -295,5 +295,13 @@ Tailnet grants or ACLs determine who can open the dashboard, including recording
 
 Before rollout, back up both SQLite databases with the SQLite backup API or with the services stopped. Record the Git SHA, board firmware, Python, faster-whisper and LM Studio model versions. Deploy intake, dashboard, worker and review services first. Verify intake health and acceptance of a signed status with a dock ID before the owner flashes matching firmware.
 
+After stopping the tasks and before starting replacements, verify that the dashboard and intake can bind their configured addresses and that the after-dock lock can be acquired. Run this from the project root with the existing Python environment and the configured intake address:
+
+~~~powershell
+python -B outputs/wait_for_shutdown.py --data-dir work/wearable-data --intake-host 192.168.50.215 --timeout 30
+~~~
+
+On timeout, keep replacements stopped and investigate the listed address or lock. The probe never deletes the lock file. Intake writes startup stderr to `intake-startup.log` in its private data directory. After-dock logs lock acquisition failures to its configured log, and the worker logs startup exceptions through its existing logger.
+
 Use `python outputs/after_dock_smoke.py` for the synthetic per-recording test. Use `python outputs/review_inbox_smoke.py` for the signed boundary, cross-recording and decision tests, and `python outputs/review_inbox_smoke.py --model qwen3.5-9b` for the local-model join and timing.
 

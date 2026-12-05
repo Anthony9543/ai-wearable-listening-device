@@ -8,6 +8,8 @@ bool validSecurityConfig();
 bool syncPinnedClock();
 bool deviceControl(const char *path, JsonDocument &payload, JsonDocument &response);
 const char *lastUploadError();
+const char *terminalUploadRejection();
+void feedLoopWatchdog();
 bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta, size_t pcmBytes);
 bool dockPresent();
 

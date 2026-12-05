@@ -72,6 +72,10 @@ CREATE TABLE IF NOT EXISTS recording_annotations (
     device_id TEXT NOT NULL, recording_id TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(device_id,recording_id)
 );
+CREATE TABLE IF NOT EXISTS moment_reviews (
+    device_id TEXT NOT NULL, recording_id TEXT NOT NULL, moment_id TEXT NOT NULL, state TEXT NOT NULL,
+    PRIMARY KEY(device_id, recording_id, moment_id)
+);
 """
 
 
@@ -154,6 +158,7 @@ class Store:
     @contextmanager
     def connect(self):
         with closing(sqlite3.connect(self.db, timeout=10)) as connection:
+            connection.execute("PRAGMA secure_delete=ON")
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA synchronous=FULL")
             connection.execute("PRAGMA foreign_keys=ON")

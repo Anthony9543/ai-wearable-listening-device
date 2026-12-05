@@ -98,6 +98,7 @@ class Device:
     def multipart(self, pcm, sidecar, signed=None):
         boundary = uuid.uuid4().hex
         headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        headers["X-Wearable-Device"] = json.loads(sidecar)["device_id"]
         if signed is None and self.key is not None:
             signed = signature(self.key, sidecar, json.loads(sidecar)["sha256"])
         if signed is not None:
@@ -201,7 +202,7 @@ def free_port():
 def run_worker(data, *extra):
     subprocess.run(
         [sys.executable, str(HERE / "worker.py"), "--data-dir", str(data),
-         "--settle-seconds", "0", "--once", *map(str, extra)],
+         "--settle-seconds", "0", "--queue-grace-seconds", "0", "--once", *map(str, extra)],
         check=True, timeout=240, creationflags=subprocess.CREATE_NO_WINDOW,
     )
 
@@ -324,6 +325,8 @@ def test_signed(root, certificate, tls_key, pin):
             assert isinstance(clock["unix_time"], int) and abs(clock["unix_time"] - time.time()) < 5
         expect(unsigned.send(*pair), 401, "INVALID_SIGNATURE")
         expect(signed.send(*pair, signed="0" * 64), 401, "INVALID_SIGNATURE")
+        wrong_key = Device(origin, bytes.fromhex("31" * 32), certificate, pin)
+        expect(wrong_key.send(*pair), 401, "INVALID_SIGNATURE")
         # Independent wire-vector calculation, without the production signing function.
         message = b"wearable-v1\nPOST\n/v1/segments\n%s\n%s\n" % (
             hashlib.sha256(pair[1]).hexdigest().encode("ascii"),
@@ -389,7 +392,7 @@ def selftest(root, args):
         check_ack(expect(client.send(*interrupted), 200), *interrupted)
         print("PASS sidecar write failure produces no ack or index row, retry replaces orphaned files", flush=True)
 
-        run_worker(data)
+        run_worker(data, "--queue-grace-seconds", "120")
         assert result(data, "gap") is None
         path, value = result(data, "ordered")
         assert [item["segment_seq"] for item in value["segments"]] == [0, 1]

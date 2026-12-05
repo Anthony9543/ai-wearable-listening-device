@@ -48,12 +48,14 @@ def main():
     parser.add_argument("--speaker-model-dir", type=Path, default=MODEL_DIR)
     parser.add_argument("--voiceprint", type=Path, default=VOICEPRINT)
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    parser.add_argument("--cluster-threshold", type=float, default=0.5)
     parser.add_argument("--threads", type=int, default=2)
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads must be positive")
     try:
-        labeler = SpeakerLabeler(args.speaker_model_dir, args.voiceprint, args.threshold, args.threads)
+        labeler = SpeakerLabeler(args.speaker_model_dir, args.voiceprint, args.threshold, args.threads,
+                                cluster_threshold=args.cluster_threshold)
         audio = read_audio(args.wav)
         reference = json.loads(args.reference.read_text(encoding="utf-8-sig"))
         started = time.perf_counter()
@@ -63,7 +65,8 @@ def main():
         report = evaluate(turns, reference, duration)
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
-    report.update(threshold=args.threshold, cpu_threads=args.threads, elapsed_seconds=elapsed,
+    report.update(threshold=args.threshold, cluster_threshold=args.cluster_threshold,
+                  cpu_threads=args.threads, elapsed_seconds=elapsed,
                   seconds_per_audio_minute=elapsed * 60 / duration, turns=len(turns))
     print(json.dumps(report, indent=2))
 

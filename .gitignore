@@ -33,8 +33,14 @@ test-keys.json
 *.sqlite3*
 *.log
 *.zip
+*.bin
+*.elf
+*.map
+build/
+*.tmp
+.wearable-review-backup/
 
 # Local dashboard captures and dated hardware notes may contain device details.
 /outputs/Dashboard-Polish*-Screenshots/
 /outputs/Wearable-*.png
-/outputs/USB-BENCH.md
+/outputs/moment-rules.json

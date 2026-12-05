@@ -8,7 +8,7 @@ The [XIAO firmware handoff](firmware/README.md) covers build, secure configurati
 
 ### Phase 1c review
 
-The approved Phase 1 first-flash source remains in firmware/Wearable. Phase 1c device changes are staged in firmware/Phase1b/Wearable. The device intentionally ends and flushes capture on stable dock assertion and resumes only after undocking, if recording is enabled. Recording while charging would require a separate product decision and bench validation.
+The canonical first-flash source is [firmware/Phase1b/Wearable](firmware/Phase1b/Wearable/). On stable dock assertion, the device ends and flushes capture. It resumes after undocking if recording is enabled.
 
 Secure upload deletion replies use HTTP 410 with `status:"deleted"` and the same `device_id`, `recording_id`, `segment_seq` and `sha256`. The device requires authenticated/pinned TLS and a complete match before clearing the local pair through its .acked marker. This also applies when raw audio has expired. Microphone recording IDs prefixed mic- require both HTTPS and HMAC at intake.
 
@@ -160,7 +160,11 @@ The server signs against the digest declared in the sidecar and then independent
 
 The local directory contains intake.sqlite3, SQLite's WAL side files, and segments/<receipt_id>.pcm and .json. A single write transaction reconciles racing uploads. Files are flushed with fsync and published with same-directory write-through renames before the SQLite WAL transaction commits with synchronous=FULL. An interruption before commit can leave unindexed files. Retrying that segment replaces the files for the same tuple and creates the index row when both writes succeed. Back up SQLite and the corresponding files together, preferably while both processes are stopped. [SQLite synchronous settings](https://sqlite.org/pragma.html#pragma_synchronous) · [Windows write-through rename](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
 
-The recording revision advances only on a newly committed segment. After a 10-second quiet window the worker waits for all sequences from zero through the highest known sequence, concatenates the PCM without guessing silence at reboot boundaries, and writes a WAV plus local transcript JSON under processed/. A later arrival queues a new revision, which matters for recordings ending on a full segment. Use the index's result_path only when done_revision equals revision. Older WAV/JSON revisions are kept. If processing fails, the worker records the error class and retries after 30 seconds. One worker may own a data directory. Keep each recording comfortably below the worker's 2 GiB raw ceiling, about 18.6 hours, because transcription also decodes audio into memory. Intake continues storing verified segments if processing is paused or fails.
+The recording revision advances only on a newly committed segment. After a 10-second quiet window, a contiguous recording is ready when a short final segment arrives or a fresh status report shows the device queue has drained. After 120 seconds without a new segment for that recording, the worker proceeds even if the same device still has other uploads pending. A manual re-run of a contiguous recording can proceed after the quiet window.
+
+After the same grace period, the worker processes recordings with missing sequence numbers. It stitches the available audio in order and places each missing sequence range and its stitched playback offset in `gaps` in the transcript JSON. The transcript dialog shows the gaps. Missing audio is skipped in playback. A late segment advances the revision and the worker rebuilds the recording with any remaining gaps. A missing tail cannot be detected from sequence numbers alone.
+
+The worker writes a stitched WAV and transcript JSON under processed/. Use result_path only when done_revision equals revision. Older revisions are kept. Intake continues storing verified segments if processing is paused or fails.
 
 ## Hermes handoff proposal
 
@@ -211,5 +215,31 @@ Speaker labeling is optional and runs on the PC. The worker uses sherpa-onnx CPU
 
    Results include time-weighted accuracy, coverage, false accepts, false rejects, and seconds per audio minute. Unknown intervals count against accuracy. Turns with less than one second of continuous speech clear of another speaker remain **Unknown**. Other speaker numbers are scoped to each recording. Tune the provisional 0.55 cosine threshold on held-out recordings from the wearable.
 
-The worker also loads an optional short-turn profile alongside the voiceprint. On this PC it was built only from two passages Anthony confirmed. It rechecks short Unknown passages by their own timestamps and caps the score increase at 0.10. It leaves disagreement between detected speakers and sub-second passages unassigned. The profile is tied to the enrollment and the embedding model, so replacing either requires recalibration. The profile stays under `work/wearable-private`.
+The optional short-turn profile requires at least five confirmed examples. The worker logs a warning and ignores older profiles without `confirmed_examples`. Rebuild those profiles from the original owner-confirmed passages plus enough additional confirmations to reach five. The profile uses passage timestamps, caps the score increase at 0.10, and stays tied to the enrollment and embedding model under `work/wearable-private`. Scored sub-windows below the threshold are labeled Other. Sub-second or overlapping passages without enough clean audio can remain Unknown. Set `--speaker-cluster-threshold` to change diarization clustering independently of the Anthony match threshold.
+
+## Secure LAN deployment
+
+On a non-loopback interface, the intake CLI requires TLS and HMAC. Use `--insecure-bench` only for an isolated synthetic LAN test. Microphone uploads still require TLS and HMAC.
+
+Signed segment uploads include `X-Wearable-Device` with the device ID. Intake rejects missing signatures and unknown device IDs before reading the body. After parsing, the header must agree with the authenticated metadata. Early failures record the well-formed device ID claimed in the header when available. The temporary `--allow-legacy-signed-upload` flag permits older devices to omit the header. Every authenticated legacy upload emits a warning, including replays. HMAC verification still applies.
+
+The dashboard defaults to the loopback HTTP smoke-test health URL. For the secure LAN intake, set its actual HTTPS listener IP and the local public certificate:
+
+```powershell
+& .\work\.venv\Scripts\python.exe .\outputs\dashboard.py --data-dir .\work\wearable-data --intake-url "https://${IntakeIp}:8765/healthz" --intake-ca .\work\wearable-private\server-cert.pem
+```
+
+Set `$IntakeIp` to the reserved address used in the certificate. Update the Windows intake task before deploying this service. Pass `-ServerIp <reserved IPv4 address> -PythonExe "<firewall-allowed Python executable>" -Port 8765 -AllowLegacySignedUpload` to `work/start-wearable-intake.ps1`. The wrapper forwards the compatibility switch to intake.
+
+Board A's restored microphone bench firmware omits the device header and receives HTTP 401 from strict intake. After updating the task, reflash Board A with the canonical firmware and verify a signed synthetic receipt. Then remove `-AllowLegacySignedUpload` from the task, restart intake, and verify another receipt. Remove the compatibility option by January 15, 2027, after the strict rollout is verified.
+
+`work/bench-intake.py` takes `--host` and optional directory paths. The enrollment listing and tuning helpers take `--device` and `--data-dir`.
+
+## Local Moments and transcription checks
+
+The worker loads the ignored `outputs/moment-rules.json` if present and otherwise uses the [example keyword rules](moment-rules.example.json). Use `--moment-rules PATH` to choose another file. An empty list disables rules. The dashboard's **Moments** inbox saves Keep and Dismiss decisions in the intake database. A re-run that shifts the passage timestamp or changes its words may create a new pending item without the prior Keep or Dismiss decision. Moments do not dispatch actions or enter Hermes.
+
+Run `python outputs/transcription_wer.py --reference EXPECTED.txt --wav TEST.wav --model-dir work/model` from the worker environment using a synthetic fixture. Use `--hypothesis ACTUAL.txt` to score an existing transcript. The report includes normalized word error rate and substitution, deletion, and insertion counts.
+
+The worker and WER harness accept `--device cuda` for local faster-whisper. CUDA requires compatible cuBLAS and cuDNN libraries. Speaker labeling remains CPU-based. [Faster-whisper GPU prerequisites](https://github.com/SYSTRAN/faster-whisper#gpu)
 

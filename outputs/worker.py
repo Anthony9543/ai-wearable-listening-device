@@ -11,6 +11,7 @@ import wave
 
 from protocol import RATE, SAMPLE_BYTES
 from storage import Store, durable_write, file_lock, publish, stable_id, sync_file
+from moments import load_rules, select_moments
 
 LOG = logging.getLogger("wearable.worker")
 
@@ -30,13 +31,14 @@ def single_worker(path):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def next_job(store, settle, real_model):
+def next_job(store, settle, real_model, queue_grace=120):
     now = time.time()
     with store.connect() as connection:
         connection.execute("BEGIN")
         # With unique nonnegative sequences, max(seq) == count - 1 means exactly 0..max.
         job = connection.execute(
             """SELECT r.device_id, r.recording_id, r.revision, r.work_epoch FROM recordings AS r
+               LEFT JOIN device_status d ON d.device_id=r.device_id
                WHERE (r.revision > r.done_revision OR (? AND r.result_engine = 'stub'))
                  AND (SELECT paused FROM worker_control WHERE id=1)=0
                  AND NOT EXISTS (SELECT 1 FROM deleted_recordings d
@@ -44,10 +46,15 @@ def next_job(store, settle, real_model):
                  AND NOT EXISTS (SELECT 1 FROM pruned_audio p
                      WHERE p.device_id=r.device_id AND p.recording_id=r.recording_id)
                  AND r.changed_at <= ? AND r.retry_after <= ?
-                 AND r.revision - 1 = (SELECT MAX(s.segment_seq) FROM segments AS s
-                     WHERE s.device_id = r.device_id AND s.recording_id = r.recording_id)
+                 AND ((r.done_revision=0 AND r.result_path IS NOT NULL)
+                   OR EXISTS (SELECT 1 FROM segments s WHERE s.device_id=r.device_id
+                       AND s.recording_id=r.recording_id AND s.complete=0)
+                   OR (d.seen_at>=r.changed_at AND json_extract(d.payload,'$.queue_count')=0)
+                   OR r.changed_at<=?)
+                 AND (r.changed_at<=? OR r.revision - 1 = (SELECT MAX(s.segment_seq) FROM segments AS s
+                     WHERE s.device_id = r.device_id AND s.recording_id = r.recording_id))
                ORDER BY r.changed_at, r.device_id, r.recording_id LIMIT 1""",
-            (real_model, now - settle, now),
+            (real_model, now - settle, now, now - queue_grace, now - queue_grace),
         ).fetchone()
         if job is None:
             return None
@@ -57,6 +64,19 @@ def next_job(store, settle, real_model):
             (job["device_id"], job["recording_id"]),
         ).fetchall()
     return job, segments
+
+
+def segment_gaps(segments):
+    gaps = []
+    next_seq = samples = 0
+    for segment in segments:
+        seq = segment["segment_seq"]
+        if seq > next_seq:
+            gaps.append({"first_missing_seq": next_seq, "last_missing_seq": seq - 1,
+                         "audio_offset_s": samples / RATE})
+        next_seq = seq + 1
+        samples += segment["pcm_bytes"] // SAMPLE_BYTES
+    return gaps
 
 
 def stitch(store, segments, destination):
@@ -80,7 +100,7 @@ def stitch(store, segments, destination):
     publish(temporary, destination)
 
 
-def load_model(model_dir, cpu_threads):
+def load_model(model_dir, cpu_threads, device="cpu"):
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     model_dir = model_dir.resolve()
@@ -90,7 +110,7 @@ def load_model(model_dir, cpu_threads):
     from faster_whisper import WhisperModel
 
     return WhisperModel(
-        str(model_dir), device="cpu", compute_type="int8", cpu_threads=cpu_threads,
+        str(model_dir), device=device, compute_type="float16" if device == "cuda" else "int8", cpu_threads=cpu_threads,
         local_files_only=True,
     )
 
@@ -118,15 +138,14 @@ def transcribe(model, wav_path, labeler=None):
         transcript.update(
             utterances=passages,
             speaker_threshold=labeler.threshold,
+            speaker_cluster_threshold=labeler.cluster_threshold,
             speaker_turns=[asdict(turn) for turn in turns],
-            moments=[{key: passage[key] for key in ("start_s", "end_s", "text", "speaker", "speaker_score")}
-                     for passage in passages],
         )
         LOG.info("Speaker labeling took %.2f seconds (%d turns)", time.monotonic() - started, len(turns))
     return transcript
 
 
-def process(store, job, segments, model, labeler=None):
+def process(store, job, segments, model, labeler=None, rules=None):
     device, recording, revision, epoch = tuple(job)
     folder = store.root / "processed" / stable_id(device, recording)
     folder.mkdir(parents=True, exist_ok=True)
@@ -136,11 +155,13 @@ def process(store, job, segments, model, labeler=None):
     artifact = folder / f"{prefix}.{engine}.json"
     stitch(store, segments, wav)
     transcript = transcribe(model, wav, labeler)
+    transcript["moments"] = select_moments(transcript["utterances"], rules if rules is not None else load_rules())
     # Local Qwen may later turn utterances into data-only proposals.
     result = {
         "trust": "untrusted_observation",
         "device_id": device, "recording_id": recording, "revision": revision,
         "truncated_final": not segments[-1]["complete"],
+        "gaps": segment_gaps(segments),
         "segments": [dict(row) for row in segments],
         "wav_file": wav.name, **transcript,
     }
@@ -154,14 +175,14 @@ def process(store, job, segments, model, labeler=None):
         )
 
 
-def work_once(store, settle, model, labeler=None):
+def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None):
     with file_lock(store.root / "recording-edit.lock"):
-        job = next_job(store, settle, model is not None)
+        job = next_job(store, settle, model is not None, queue_grace)
         if job is None:
             return False
         row, segments = job
         try:
-            process(store, row, segments, model, labeler)
+            process(store, row, segments, model, labeler, rules)
             LOG.info("Processed revision %d (%d segments)", row["revision"], len(segments))
         except Exception as exc:
             name = type(exc).__name__
@@ -180,15 +201,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--model-dir", type=Path, help="Local faster-whisper model. Omit for stub mode")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--moment-rules", type=Path, help="Local JSON keyword rules")
     parser.add_argument("--speaker-labels", action="store_true", help="Diarize and label against the local voiceprint")
     parser.add_argument("--speaker-model-dir", type=Path, help="Local directory with embedding.onnx and segmentation.onnx")
     parser.add_argument("--speaker-threshold", type=float, help="Minimum Anthony cosine score (default 0.55)")
+    parser.add_argument("--speaker-cluster-threshold", type=float, default=0.5,
+                        help="Clustering distance cutoff for speaker diarization (default 0.5)")
     parser.add_argument("--cpu-threads", type=int, default=2)
     parser.add_argument("--settle-seconds", type=float, default=10)
+    parser.add_argument("--queue-grace-seconds", type=float, default=120,
+                        help="Wait for late segments before processing a partial or still-queued recording")
     parser.add_argument("--once", action="store_true", help="Drain currently ready jobs and exit")
     args = parser.parse_args()
-    if args.cpu_threads < 1 or not 0 <= args.settle_seconds < float("inf"):
-        parser.error("Use positive CPU threads and a finite, nonnegative settle interval")
+    if args.cpu_threads < 1 or any(not 0 <= value < float("inf") for value in (args.settle_seconds, args.queue_grace_seconds)):
+        parser.error("Use positive CPU threads and finite, nonnegative queue intervals")
+    try:
+        rules = load_rules(args.moment_rules)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        parser.error(f"Invalid moment rules: {exc}")
+    logging.basicConfig(level=logging.INFO)
     labeler = None
     if args.speaker_labels:
         if not args.model_dir:
@@ -197,18 +229,18 @@ def main():
 
         threshold = DEFAULT_THRESHOLD if args.speaker_threshold is None else args.speaker_threshold
         try:
-            labeler = SpeakerLabeler(args.speaker_model_dir or MODEL_DIR, VOICEPRINT, threshold, args.cpu_threads)
+            labeler = SpeakerLabeler(args.speaker_model_dir or MODEL_DIR, VOICEPRINT, threshold, args.cpu_threads,
+                                    cluster_threshold=args.speaker_cluster_threshold)
         except ImportError:
             parser.error("Install the optional speaker requirements first")
         except (OSError, ValueError, RuntimeError) as exc:
             parser.error(str(exc))
-    logging.basicConfig(level=logging.INFO)
     store = Store(args.data_dir)
     with single_worker(store.root / "worker.lock"):
-        model = load_model(args.model_dir, args.cpu_threads) if args.model_dir else None
+        model = load_model(args.model_dir, args.cpu_threads, args.device) if args.model_dir else None
         while True:
             try:
-                if work_once(store, args.settle_seconds, model, labeler):
+                if work_once(store, args.settle_seconds, model, labeler, queue_grace=args.queue_grace_seconds, rules=rules):
                     continue
             except RuntimeError:
                 if args.once:

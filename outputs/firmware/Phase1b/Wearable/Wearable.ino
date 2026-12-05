@@ -5,6 +5,8 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <esp_mac.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <esp_timer.h>
 #include <psa/crypto.h>
 
@@ -37,6 +39,9 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #ifndef BENCH_USB_MIC_SECONDS
 #define BENCH_USB_MIC_SECONDS 15
 #endif
+#ifndef DOCK_RELEASE_DEBOUNCE_MS
+#define DOCK_RELEASE_DEBOUNCE_MS 75
+#endif
 
 namespace {
 constexpr bool usbBench = BENCH_USB_POWER != 0;
@@ -51,15 +56,20 @@ bool serialDock = false;
 bool testCaptureRequested = false;
 uint32_t testCaptureStarted = 0;
 constexpr char queueDir[] = "/sd/wearable";
+constexpr char rejectedDir[] = "/sd/wearable/rejected";
+constexpr unsigned terminalRetries = 3;
+constexpr uint64_t terminalRetrySeconds = 60;
 constexpr unsigned sampleRate = 16000;
 constexpr size_t sampleBytes = 2;
 constexpr size_t fullBytes = sampleRate * sampleBytes * 300;
 constexpr int batteryPin = 5;
-constexpr char firmwareVersion[] = "1.2.0";
+constexpr char firmwareVersion[] = "1.2.1";
 constexpr size_t blockBytes = 512;
 constexpr unsigned maxBookmarks = 128;
 constexpr uint32_t flushIntervalMs = 5000;
 constexpr uint32_t minDockMs = 300;
+constexpr uint32_t releaseDebounceUs = DOCK_RELEASE_DEBOUNCE_MS * 1000;
+static_assert(DOCK_RELEASE_DEBOUNCE_MS >= 50 && DOCK_RELEASE_DEBOUNCE_MS <= 100, "Dock debounce must be 50–100 ms");
 constexpr uint64_t sdReserveBytes = 256 * 1024;
 constexpr uint32_t wifiRetryMs = 15000;
 static_assert(Config::statusLedPin == 4, "Use the external D3/GPIO4 LED. GPIO21 is SD chip select.");
@@ -109,7 +119,15 @@ uint32_t lastStatus = 0;
 bool buttonRaw = false;
 bool buttonPressed = false;
 bool buttonLongHandled = false;
-volatile bool dockInterrupted = false;
+bool dockInterrupted = false;
+bool watchdogArmed = false;
+portMUX_TYPE dockMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool physicalReleased = false, physicalReleaseLatched = false;
+volatile uint32_t physicalReleaseUs = 0;
+int effectiveTxQuarterDbm = -1;
+String lastRejectedCode;
+const char *bootResetName = "UNKNOWN";
+uint64_t resetCount = 0;
 uint64_t bootSamples = 0;
 uint64_t nextRecording = 0;
 unsigned sequence = 0;
@@ -194,8 +212,45 @@ void readBenchDockCommand() {
   }
 }
 
-void ARDUINO_ISR_ATTR dockReleased() {
-  dockInterrupted = true;
+void ARDUINO_ISR_ATTR dockEdge() {
+  const bool released = digitalRead(Config::dockPin) != (Config::dockActiveLow ? LOW : HIGH);
+  const uint32_t now = esp_timer_get_time();
+  portENTER_CRITICAL_ISR(&dockMux);
+  if (released) physicalReleaseUs = now;
+  else if (physicalReleased && now - physicalReleaseUs >= releaseDebounceUs) physicalReleaseLatched = true;
+  physicalReleased = released;
+  portEXIT_CRITICAL_ISR(&dockMux);
+}
+
+bool stableDockRelease() {
+  if (serialDock) return false;
+  portENTER_CRITICAL(&dockMux);
+  const bool released = physicalReleaseLatched ||
+                        (physicalReleased && uint32_t(esp_timer_get_time() - physicalReleaseUs) >= releaseDebounceUs);
+  portEXIT_CRITICAL(&dockMux);
+  return released;
+}
+
+void clearDockRelease() {
+  portENTER_CRITICAL(&dockMux);
+  physicalReleaseLatched = false;
+  portEXIT_CRITICAL(&dockMux);
+}
+
+void armLoopWatchdog() {
+  uint32_t idleMask = 0;
+#ifdef CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0
+  idleMask |= 1;
+#endif
+#ifdef CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1
+  idleMask |= 2;
+#endif
+  const esp_task_wdt_config_t config{.timeout_ms = 25000, .idle_core_mask = idleMask, .trigger_panic = true};
+  esp_err_t result = esp_task_wdt_init(&config);
+  if (result == ESP_ERR_INVALID_STATE) result = esp_task_wdt_reconfigure(&config);
+  watchdogArmed = result == ESP_OK &&
+                  (esp_task_wdt_status(nullptr) == ESP_OK || esp_task_wdt_add(nullptr) == ESP_OK);
+  Serial.printf("Loop task watchdog: %s\n", watchdogArmed ? "25 s" : "setup failed");
 }
 
 void updateLed(void *) {
@@ -325,6 +380,7 @@ std::vector<String> filesWithSuffix(const char *suffix) {
   if (!directory) return paths;
   const size_t suffixLength = strlen(suffix);
   while (auto *entry = readdir(directory)) {
+    feedLoopWatchdog();
     String name(entry->d_name);
     if ((name.startsWith("sim-") || name.startsWith("mic-")) && name.endsWith(suffix)) {
       paths.emplace_back(String(queueDir) + "/" + name.substring(0, name.length() - suffixLength));
@@ -337,7 +393,7 @@ std::vector<String> filesWithSuffix(const char *suffix) {
 bool clearAcknowledged(const String &base) {
   // The ack marker remains if cleanup is interrupted. It never enters the upload scan.
   return discard(base + ".open") && discard(base + ".marks") &&
-         discard(base + ".pcm") && discard(base + ".acked");
+         discard(base + ".pcm") && discard(base + ".retries") && discard(base + ".acked");
 }
 
 bool finalizeSegment(const String &base, size_t bytes, const String &digest, int64_t lost = -1) {
@@ -393,6 +449,7 @@ bool recoverSegment(const String &base) {
   static uint8_t buffer[2048];
   uint8_t digest[32];
   for (size_t remaining = bytes; good && remaining; ) {
+    feedLoopWatchdog();
     const size_t chunk = min(remaining, sizeof buffer);
     good = fread(buffer, 1, chunk, file) == chunk && psa_hash_update(&hash, buffer, chunk) == PSA_SUCCESS;
     remaining -= chunk;
@@ -408,11 +465,37 @@ bool recoverSegment(const String &base) {
   return finalizeSegment(base, bytes, digestHex(digest));
 }
 
+const char *resetReasonName(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON: return "POWER_ON";
+    case ESP_RST_EXT: return "EXTERNAL_PIN";
+    case ESP_RST_SW: return "SOFTWARE";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INTERRUPT_WATCHDOG";
+    case ESP_RST_TASK_WDT: return "TASK_WATCHDOG";
+    case ESP_RST_WDT: return "WATCHDOG";
+    case ESP_RST_DEEPSLEEP: return "DEEP_SLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "SDIO";
+    case ESP_RST_USB: return "USB";
+    case ESP_RST_JTAG: return "JTAG";
+    case ESP_RST_EFUSE: return "EFUSE";
+    case ESP_RST_PWR_GLITCH: return "POWER_GLITCH";
+    case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP";
+    default: return "UNKNOWN";
+  }
+}
+
 bool newBootId() {
   Preferences preferences;
   if (!preferences.begin("wearable", false)) return false;
   uint64_t serial = preferences.getULong64("boot", 0);
   const bool saved = serial != UINT64_MAX && preferences.putULong64("boot", ++serial) == sizeof serial;
+  if (saved) {
+    resetCount = serial;
+    if (preferences.putString("reset-reason", bootResetName) != strlen(bootResetName))
+      Serial.println("Could not save reset reason to NVS.");
+  }
   preferences.end();
   char id[40];
   snprintf(id, sizeof id, "%012llx-%016llx",
@@ -516,7 +599,9 @@ void startCapture() {
   if (captureFault || !deviceSettings.enabled) return;
   checkCaptureSpace();
   if (storageFull) return;
-  recordingId = String(Config::enableMicrophone ? "mic-" : "sim-") + bootId + "-" + String(++nextRecording);
+  char counter[21];
+  snprintf(counter, sizeof counter, "%020llu", static_cast<unsigned long long>(++nextRecording));
+  recordingId = String(Config::enableMicrophone ? "mic-" : "sim-") + bootId + "-" + counter;
   sequence = 0;
   nextSynthetic = millis();
   if (Config::enableMicrophone) {
@@ -645,6 +730,12 @@ bool uploadBefore(const String &a, const String &b) {
   if (!b.length()) return a.length();
   const int aa = a.lastIndexOf('-'), bb = b.lastIndexOf('-');
   const String first = a.substring(0, aa), second = b.substring(0, bb);
+  const int recordA = first.lastIndexOf('-'), recordB = second.lastIndexOf('-');
+  const String bootA = first.substring(0, recordA), bootB = second.substring(0, recordB);
+  if (bootA != bootB) return bootA < bootB;
+  const uint64_t recordingA = strtoull(first.c_str() + recordA + 1, nullptr, 10);
+  const uint64_t recordingB = strtoull(second.c_str() + recordB + 1, nullptr, 10);
+  if (recordingA != recordingB) return recordingA < recordingB;
   if (first != second) return first < second;
   return a.substring(aa + 1).toInt() < b.substring(bb + 1).toInt();
 }
@@ -654,11 +745,13 @@ bool nextUploadPath(String &result, unsigned *queued = nullptr) {
   if (!directory) return false;
   String first, next;
   while (true) {
+    feedLoopWatchdog();
     errno = 0;
     const auto *entry = readdir(directory);
     if (!entry) break;
     String name(entry->d_name);
     if (!(name.startsWith("sim-") || name.startsWith("mic-")) || !name.endsWith(".json")) continue;
+    if (name.startsWith("mic-") && ((usbBench && !usbMicTest) || !Config::useTls || !Config::hmacKey[0])) continue;
     if (queued) ++*queued;
     String path = String(queueDir) + "/" + name.substring(0, name.length() - 5);
     if (uploadBefore(path, first)) first = path;
@@ -668,6 +761,69 @@ bool nextUploadPath(String &result, unsigned *queued = nullptr) {
   closedir(directory);
   result = next.length() ? next : first;
   return scanned;
+}
+
+bool moveRejectedPart(const String &from, const String &to) {
+  if (exists(from)) return !exists(to) && rename(from.c_str(), to.c_str()) == 0;
+  return exists(to);
+}
+
+bool finishQuarantine(const String &base) {
+  if (mkdir(rejectedDir, 0755) != 0 && errno != EEXIST) return false;
+  const String destination = String(rejectedDir) + base.substring(base.lastIndexOf('/'));
+  // Publish the archived sidecar last. A power loss leaves the .reject marker for retry.
+  return moveRejectedPart(base + ".pcm", destination + ".pcm") &&
+         moveRejectedPart(base + ".retries", destination + ".reason") &&
+         moveRejectedPart(base + ".reject", destination + ".json");
+}
+
+unsigned rejectedCount() {
+  unsigned count = 0;
+  DIR *directory = opendir(rejectedDir);
+  if (directory) {
+    while (const auto *entry = readdir(directory)) {
+      feedLoopWatchdog();
+      if (String(entry->d_name).endsWith(".json")) ++count;
+    }
+    closedir(directory);
+  }
+  return count + filesWithSuffix(".reject").size();
+}
+
+bool recordTerminalRejection(const String &base, const char *code) {
+  if (!Config::useTls || !syncedClock()) return false;
+  const uint64_t now = time(nullptr);
+  const String path = base + ".retries";
+  FILE *file = fopen(path.c_str(), "a+b");
+  if (!file) return false;
+  rewind(file);
+  unsigned count = 0;
+  uint64_t latest = 0;
+  char line[96];
+  while (fgets(line, sizeof line, file)) {
+    feedLoopWatchdog();
+    if (!strchr(line, '\n')) continue;
+    ++count;
+    const char *timestamp = strchr(line, ' ');
+    if (timestamp) latest = max(latest, static_cast<uint64_t>(strtoull(timestamp + 1, nullptr, 10)));
+  }
+  if (latest && (now < latest || now - latest < terminalRetrySeconds)) {
+    fclose(file);
+    return false;
+  }
+  const bool written = !ferror(file) &&
+                       fprintf(file, "%s %llu\n", code, static_cast<unsigned long long>(now)) > 0 &&
+                       syncFile(file);
+  const bool closed = fclose(file) == 0;
+  if (!written || !closed || ++count < terminalRetries) return false;
+  if (rename((base + ".json").c_str(), (base + ".reject").c_str()) != 0) return false;
+  lastRejectedCode = code;
+  statusSent = false;
+  Preferences preferences;
+  if (preferences.begin("wearable", false)) preferences.putString("reject-code", lastRejectedCode);
+  Serial.printf("Quarantined a rejected segment after %u terminal responses (%s).\n", count, code);
+  if (!finishQuarantine(base)) Serial.println("Rejected segment retained for quarantine recovery.");
+  return true;
 }
 
 bool sendNext() {
@@ -696,7 +852,12 @@ bool sendNext() {
   }
   const String expected = String(queueDir) + "/" + meta["recording_id"].as<String>() + "-" +
                           String(meta["segment_seq"].as<unsigned>());
-  if (base != expected || !uploadSegment(base, sidecar, meta, info.st_size) || !dockPresent()) return false;
+  if (base != expected) return false;
+  if (!uploadSegment(base, sidecar, meta, info.st_size)) {
+    const char *code = terminalUploadRejection();
+    return code && dockPresent() && recordTerminalRejection(base, code);
+  }
+  if (!dockPresent()) return false;
   if (rename((base + ".json").c_str(), (base + ".acked").c_str()) != 0) return false;
   const bool cleared = clearAcknowledged(base);
   if (storageFull) checkCaptureSpace();
@@ -764,6 +925,14 @@ bool sendDeviceStatus() {
   unsigned queued = 0;
   report["queue_count"] = nullptr;
   if (mounted && nextUploadPath(candidate, &queued)) report["queue_count"] = queued;
+  report["rejected_count"] = mounted ? rejectedCount() : 0;
+  report["reset_reason"] = bootResetName;
+  report["reset_count"] = resetCount;
+  report["last_rejected_code"] = lastRejectedCode.length() ? lastRejectedCode.c_str() : nullptr;
+  if (effectiveTxQuarterDbm >= 0) {
+    report["effective_tx_quarter_dbm"] = effectiveTxQuarterDbm;
+    report["tx_power_source"] = usbBench ? "bench_override" : "device_settings";
+  }
   report["recording_enabled"] = deviceSettings.enabled && !recordingPaused;
   report["recording_active"] = capturing;
   report["rssi_dbm"] = nullptr;
@@ -854,6 +1023,7 @@ void dockTick() {
       }
       Serial.printf("Wi-Fi TX limit %.2f dBm (driver reports %.2f dBm)\n",
                     txPower / 4.0, static_cast<int>(WiFi.getTxPower()) / 4.0);
+      effectiveTxQuarterDbm = static_cast<int>(WiFi.getTxPower());
       if (usbBench) Serial.printf("Wi-Fi join: connected=no status=%d\n", WiFi.status());
       if (!dockPresent()) return;
       WiFi.begin(Config::wifiSsid, Config::wifiPassword);
@@ -899,14 +1069,20 @@ void dockTick() {
 
 bool dockPresent() {
   readBenchDockCommand();
-  return !dockInterrupted && dockSignalActive();
+  return !dockInterrupted && !stableDockRelease() && (docked || dockSignalActive());
+}
+
+void feedLoopWatchdog() {
+  if (watchdogArmed) esp_task_wdt_reset();
 }
 
 void setup() {
   Serial.begin(115200);
+  bootResetName = resetReasonName(esp_reset_reason());
   if (usbBench) {
     const uint32_t started = millis();
     while (!Serial && millis() - started < 2000) delay(20);
+    Serial.printf("Reset reason: %s\n", bootResetName);
     if (usbMicTest)
       Serial.printf("BENCH MODE - USB microphone test. Idle at boot. Send r to record %lu seconds.\n",
                     (unsigned long)usbMicSeconds);
@@ -926,13 +1102,15 @@ void setup() {
     }
     Serial.printf("Device: %s\n", deviceId);
   }
+  if (!usbBench) Serial.printf("Reset reason: %s\n", bootResetName);
+  armLoopWatchdog();
   ledcAttach(Config::statusLedPin, 5000, 8);
   const esp_timer_create_args_t timerArgs{.callback = updateLed, .name = "status-led"};
   if (esp_timer_create(&timerArgs, &ledTimer) == ESP_OK) esp_timer_start_periodic(ledTimer, 20000);
   ledMode.store(LedMode::error);
   pinMode(Config::dockPin, Config::dockActiveLow ? INPUT_PULLUP : INPUT_PULLDOWN);
   if (!usbBench && Config::chgPin >= 0) pinMode(Config::chgPin, Config::chgActiveLow ? INPUT_PULLUP : INPUT_PULLDOWN);
-  attachInterrupt(digitalPinToInterrupt(Config::dockPin), dockReleased, Config::dockActiveLow ? RISING : FALLING);
+  attachInterrupt(digitalPinToInterrupt(Config::dockPin), dockEdge, CHANGE);
   if (Config::bookmarkPin >= 0) pinMode(Config::bookmarkPin, INPUT_PULLUP);
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF);
@@ -958,7 +1136,12 @@ void setup() {
   }
   loadDeviceSettings();
   if (mounted) {
+    Preferences preferences;
+    if (preferences.begin("wearable", true)) lastRejectedCode = preferences.getString("reject-code", "");
     for (const String &base : filesWithSuffix(".acked")) clearAcknowledged(base);
+    for (const String &base : filesWithSuffix(".reject")) {
+      if (!finishQuarantine(base)) Serial.println("Rejected segment retained for quarantine recovery.");
+    }
     for (const String &base : filesWithSuffix(".open")) {
       if (!recoverSegment(base)) Serial.println("Unfinished segment retained for recovery.");
     }
@@ -969,13 +1152,14 @@ void setup() {
 }
 
 void loop() {
+  feedLoopWatchdog();
   if (!ready) {
     delay(200);
     return;
   }
   readBenchDockCommand();
   const bool signal = dockSignalActive();
-  if (docked && (!signal || dockInterrupted)) {
+  if (docked && (stableDockRelease() || dockInterrupted)) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     docked = false;
@@ -990,8 +1174,9 @@ void loop() {
     Serial.println("Undocked.");
   }
   if (signal && !docked) {
-    if (!waitingToDock || dockInterrupted) {
+    if (!waitingToDock || dockInterrupted || stableDockRelease()) {
       dockInterrupted = false;
+      clearDockRelease();
       waitingToDock = true;
       dockActiveSince = millis();
     }

@@ -38,6 +38,8 @@ class Metadata(BaseModel):
     bookmarks: list[Offset]
     sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     complete: bool
+    speech_score: Annotated[int, Field(ge=0, le=100)] | None = None
+    recording_end_seq: Annotated[int, Field(ge=0, le=300)] | None = None
     settings_revision: Offset | None = None
     segment_seconds: Annotated[int, Field(ge=15, le=300)] | None = None
     dropped_samples: Offset | None = None
@@ -45,6 +47,11 @@ class Metadata(BaseModel):
 
     @model_validator(mode="after")
     def validate_time(self):
+        if self.recording_end_seq is not None and (
+            self.segment_seq > self.recording_end_seq or
+            (not self.complete and self.segment_seq != self.recording_end_seq)
+        ):
+            raise ValueError("Chunk sequence or truncation disagrees with the recording seal")
         value = self.start_time
         if value is None and self.time_confidence == "uncertain":
             return self

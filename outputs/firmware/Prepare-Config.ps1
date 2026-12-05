@@ -94,7 +94,7 @@ if ($BenchUsbPower) {
 $sketch = Join-Path $private "$variant/Wearable"
 New-Item -Path $sketch -ItemType Directory -Force | Out-Null
 $source = 'Phase1b/Wearable'
-foreach ($name in @('Wearable.ino', 'Upload.h', 'Upload.cpp', 'CapturePolicy.h', 'Config.example.h')) {
+foreach ($name in @('Wearable.ino', 'Upload.h', 'Upload.cpp', 'CapturePolicy.h', 'SpeechScore.h', 'Config.example.h')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "$source/$name") -Destination $sketch
 }
 @"

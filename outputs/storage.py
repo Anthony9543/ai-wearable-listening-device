@@ -174,11 +174,12 @@ class Store:
             connection.execute("BEGIN IMMEDIATE")
             for table, field, definition in (
                 ("segments", "ingested_at", "REAL"),
+                ("segments", "recording_end_seq", "INTEGER"),
                 ("recordings", "work_epoch", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if field not in {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN {field} {definition}")
-                    if table == "segments":
+                    if field == "ingested_at":
                         existing = connection.execute("SELECT receipt_id FROM segments").fetchall()
                         for row in existing:
                             try:
@@ -202,7 +203,7 @@ class Store:
         recording = (metadata.device_id, metadata.recording_id)
         key = (*recording, metadata.segment_seq)
         receipt = stable_id(*key)
-        optional = {"settings_revision", "segment_seconds", "dropped_samples", "battery_mv"}
+        optional = {"settings_revision", "segment_seconds", "dropped_samples", "battery_mv", "speech_score", "recording_end_seq"}
         canonical = json.dumps(metadata.model_dump(exclude={key for key in optional if getattr(metadata, key) is None}),
                                sort_keys=True, separators=(",", ":"))
         metadata_digest = sha256(canonical.encode("ascii"))
@@ -234,6 +235,12 @@ class Store:
                 if not (pcm_path.is_file() and json_path.is_file()):
                     raise Rejected(503, "STORAGE_UNAVAILABLE", "The indexed files are unavailable")
             else:
+                wrong_seal = connection.execute(
+                    """SELECT 1 FROM segments WHERE device_id=? AND recording_id=?
+                       AND recording_end_seq IS NOT ? LIMIT 1""", (*recording, metadata.recording_end_seq),
+                ).fetchone()
+                if wrong_seal:
+                    raise Rejected(409, "RECORDING_SEAL_CONFLICT", "Recording chunks disagree on the last sequence")
                 boundary = connection.execute(
                     """SELECT 1 FROM segments
                        WHERE device_id = ? AND recording_id = ? AND
@@ -256,8 +263,8 @@ class Store:
                 )
                 connection.execute(
                     """INSERT INTO segments(device_id, recording_id, segment_seq, receipt_id, pcm_digest,
-                       metadata_digest, pcm_bytes, complete, ingested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (*key, receipt, metadata.sha256, metadata_digest, len(audio), metadata.complete, time.time())
+                       metadata_digest, pcm_bytes, complete, ingested_at, recording_end_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (*key, receipt, metadata.sha256, metadata_digest, len(audio), metadata.complete, time.time(), metadata.recording_end_seq)
                 )
         return {
             "status": "stored", "receipt_id": receipt, "device_id": metadata.device_id,

@@ -118,6 +118,9 @@ function overview(device) {
     +'<div class="details"><span>Recording <strong>'+escape(!s?'Unknown':s.recording_enabled?(s.recording_active?'On · capturing':'On · ready'):'Off')+'</strong></span><span>Charging <strong>'+charge+'</strong></span><span>Firmware <strong>'+escape(s?.firmware_version)+'</strong></span><span>Last seen <strong>'+escape(stamp(device?.seen_at))+'</strong></span>'
     +'<span id="effective-tx"></span><span id="last-reset" hidden></span></div></section>'
     +'<section class="panel">'+header('Sync & worker','sync',badge(workerLabel,worker.state==='running'?'good':worker.state==='paused'?'warn':''))
+    +(s?.drain_total!=null?'<p class="hint">'+count(s.drain_processed)+' of '+count(s.drain_total)+
+        ' chunks processed · '+count(s.speech_processed)+' likely speech processed · '+
+        count(s.speech_pending)+' likely speech pending</p>':'')
     +'<div class="sync-values"><span><strong>'+count(s?.queue_count)+'</strong> on device</span><span><strong>'+count(device?.today)+'</strong> uploaded today</span><span>Last upload <strong>'+escape(clock(device?.last_upload))+'</strong></span></div>'
     +'<div class="failures"><p class="hint" id="rejected-count" hidden></p>'
     +(issues||'<p class="hint">No recent upload failures</p>')+purges+'</div><div class="settings-foot"><button id="worker-control">'+(worker.paused?'Resume worker':'Pause worker')+'</button></div></section></div>'+reviewOverview(device);

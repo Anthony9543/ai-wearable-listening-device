@@ -11,6 +11,7 @@
 #include <esp_timer.h>
 #include <psa/crypto.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <dirent.h>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "CapturePolicy.h"
+#include "SpeechScore.h"
 #include "Upload.h"
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
@@ -203,7 +205,16 @@ CapturePolicy::DockTransfer dockTransfer;
 String bootId;
 String recordingId;
 String activeBase;
-String lastTried;
+SpeechScore speechScore;
+uint32_t maxScoreUs = 0;
+struct QueuedChunk {
+  String path;
+  bool speech;
+  int finalSequence;
+};
+std::vector<QueuedChunk> uploadQueue;
+bool uploadQueueLoaded = false;
+unsigned drainTotal = 0, drainSent = 0, drainSpeechPending = 0, drainSpeechSent = 0;
 FILE *activePcm = nullptr;
 size_t activeBytes = 0;
 psa_hash_operation_t activeHash = PSA_HASH_OPERATION_INIT;
@@ -472,7 +483,10 @@ bool finalizeSegment(const String &base, size_t bytes, const String &digest, int
   const size_t target = meta["_target_bytes"] | fullBytes;
   if (target > fullBytes || !CapturePolicy::validChunk(bytes, target) || !bytes) return false;
   meta.remove("_target_bytes");
-  if (lost >= 0) meta["dropped_samples"] = lost;
+  if (lost >= 0) {
+    meta["dropped_samples"] = lost;
+    if (meta["speech_score"].is<unsigned>()) meta["speech_score"] = speechScore.percent();
+  }
   meta["complete"] = bytes == target;
   JsonArray bookmarks = meta["bookmarks"].to<JsonArray>();
   FILE *marks = fopen((base + ".marks").c_str(), "rb");
@@ -615,6 +629,7 @@ bool openSegment() {
   if (haveUndockedSample && undockedMv >= 2500 && undockedMv <= 4500) meta["battery_mv"] = undockedMv;
   activeLimit = chunkBytes();
   if (production) meta["segment_seconds"] = deviceSettings.segmentSeconds;
+  meta["speech_score"] = 0;
   if (deviceSettings.revision) meta["settings_revision"] = deviceSettings.revision;
   meta["_target_bytes"] = activeLimit;
   if (!commitJson(activeBase + ".open", meta)) return false;
@@ -628,6 +643,8 @@ bool openSegment() {
     return false;
   }
   activeBytes = 0;
+  speechScore = {};
+  maxScoreUs = 0;
   bookmarkCount = 0;
   lastFlush = millis();
   return true;
@@ -648,8 +665,8 @@ bool closeSegment() {
   const uint32_t totalLost = droppedSamples;
   const uint32_t lost = totalLost - dropBaseline;
   dropBaseline = totalLost;
-  Serial.printf("Capture dropped=%lu max_fwrite_us=%lu max_fsync_us=%lu\n",
-                (unsigned long)lost, (unsigned long)maxWriteUs, (unsigned long)maxSyncUs);
+  Serial.printf("Capture dropped=%lu max_fwrite_us=%lu max_fsync_us=%lu max_score_us=%lu\n",
+                (unsigned long)lost, (unsigned long)maxWriteUs, (unsigned long)maxSyncUs, (unsigned long)maxScoreUs);
   return finalizeSegment(activeBase, activeBytes, digestHex(digest), lost);
 }
 
@@ -803,6 +820,10 @@ void captureBlock() {
     stopAfterWriteError();
     return;
   }
+  const int64_t scoreStart = esp_timer_get_time();
+  for (size_t i = 0; i < count; i += sampleBytes)
+    speechScore.sample(static_cast<int16_t>(data[i] | uint16_t(data[i + 1]) << 8));
+  maxScoreUs = max(maxScoreUs, static_cast<uint32_t>(esp_timer_get_time() - scoreStart));
   activeBytes += count;
   bootSamples += count / sampleBytes;
   recordedThisWear = true;
@@ -843,27 +864,100 @@ bool uploadBefore(const String &a, const String &b) {
   return a.substring(aa + 1).toInt() < b.substring(bb + 1).toInt();
 }
 
-bool nextUploadPath(String &result, unsigned *queued = nullptr) {
+String recordingBase(const String &chunk) {
+  return chunk.substring(0, chunk.lastIndexOf('-'));
+}
+
+bool loadUploadQueue() {
+  uploadQueue.clear();
+  std::vector<String> unfinished;
+  for (const String &base : filesWithSuffix(".open"))
+    if (!recoverSegment(base)) unfinished.push_back(recordingBase(base));
   DIR *directory = opendir(queueDir);
   if (!directory) return false;
-  String first, next;
+  bool scanned = false;
   while (true) {
     feedLoopWatchdog();
     errno = 0;
     const auto *entry = readdir(directory);
-    if (!entry) break;
+    if (!entry) {
+      scanned = errno == 0;
+      break;
+    }
     String name(entry->d_name);
     if (!(name.startsWith("sim-") || name.startsWith("mic-")) || !name.endsWith(".json")) continue;
     if (name.startsWith("mic-") && ((usbBench && !usbMicTest) || !Config::useTls || !Config::hmacKey[0])) continue;
-    if (queued) ++*queued;
-    String path = String(queueDir) + "/" + name.substring(0, name.length() - 5);
-    if (uploadBefore(path, first)) first = path;
-    if ((!lastTried.length() || uploadBefore(lastTried, path)) && uploadBefore(path, next)) next = path;
+    const String path = String(queueDir) + "/" + name.substring(0, name.length() - 5);
+    const String group = recordingBase(path);
+    if (std::find(unfinished.begin(), unfinished.end(), group) == unfinished.end())
+      uploadQueue.push_back({path, false, -1});
   }
-  const bool scanned = errno == 0;
   closedir(directory);
-  result = next.length() ? next : first;
-  return scanned;
+  if (!scanned) return false;
+  std::sort(uploadQueue.begin(), uploadQueue.end(), [](const QueuedChunk &a, const QueuedChunk &b) {
+    return uploadBefore(a.path, b.path);
+  });
+  const int64_t started = esp_timer_get_time();
+  drainSpeechPending = 0;
+  for (size_t first = 0; first < uploadQueue.size();) {
+    const String group = recordingBase(uploadQueue[first].path);
+    size_t end = first + 1;
+    while (end < uploadQueue.size() && recordingBase(uploadQueue[end].path) == group) ++end;
+    bool needsSeal = false;
+    for (size_t i = first; i < end; ++i) {
+      feedLoopWatchdog();
+      JsonDocument meta;
+      String raw;
+      if (readJson(uploadQueue[i].path + ".json", raw, meta) && meta["speech_score"].is<unsigned>()) {
+        uploadQueue[i].finalSequence = 0;
+        uploadQueue[i].speech = SpeechScore::likely(meta["speech_score"].as<unsigned>());
+        if (uploadQueue[i].speech) ++drainSpeechPending;
+        needsSeal = true;
+      }
+    }
+    if (needsSeal) {
+      const String path = group + ".last";
+      const unsigned highest = uploadQueue[end - 1].path.substring(group.length() + 1).toInt();
+      JsonDocument seal;
+      String raw;
+      if (exists(path)) {
+        if (!readJson(path, raw, seal) || !seal["seq"].is<unsigned>() || seal["seq"].as<unsigned>() < highest)
+          return false;
+      } else {
+        seal["seq"] = highest;
+      }
+      for (size_t i = first; i < end; ++i)
+        if (uploadQueue[i].finalSequence >= 0) uploadQueue[i].finalSequence = seal["seq"].as<unsigned>();
+    }
+    first = end;
+  }
+  std::sort(uploadQueue.begin(), uploadQueue.end(), [](const QueuedChunk &a, const QueuedChunk &b) {
+    return a.speech != b.speech ? a.speech : uploadBefore(a.path, b.path);
+  });
+  drainTotal = drainSent + uploadQueue.size();
+  Serial.printf("Queue scan: %lu us, %u pending chunks\n",
+                (unsigned long)(esp_timer_get_time() - started), (unsigned)uploadQueue.size());
+  return true;
+}
+
+void advanceUploadQueue(bool processed) {
+  const bool speech = uploadQueue.front().speech;
+  if (processed) {
+    const String group = recordingBase(uploadQueue.front().path);
+    uploadQueue.erase(uploadQueue.begin());
+    ++drainSent;
+    if (speech) {
+      ++drainSpeechSent;
+      --drainSpeechPending;
+    }
+    if (std::none_of(uploadQueue.begin(), uploadQueue.end(), [&](const QueuedChunk &chunk) {
+          return recordingBase(chunk.path) == group;
+        })) discard(group + ".last");
+  } else {
+    const auto end = std::find_if(uploadQueue.begin(), uploadQueue.end(),
+                                  [speech](const QueuedChunk &chunk) { return chunk.speech != speech; });
+    std::rotate(uploadQueue.begin(), uploadQueue.begin() + 1, end);
+  }
 }
 
 bool moveRejectedPart(const String &from, const String &to) {
@@ -928,8 +1022,8 @@ bool recordTerminalRejection(const String &base, const char *code) {
   return true;
 }
 
-bool sendNext(const String &base) {
-  lastTried = base;
+bool sendNext(const QueuedChunk &chunk) {
+  const String &base = chunk.path;
   // Recording provenance lives in the persisted filename and sidecar ID.
   // A later synthetic configuration must never send previous microphone data in plaintext.
   if (base.startsWith(String(queueDir) + "/mic-") &&
@@ -949,6 +1043,17 @@ bool sendNext(const String &base) {
   const String expected = String(queueDir) + "/" + meta["recording_id"].as<String>() + "-" +
                           String(meta["segment_seq"].as<unsigned>());
   if (base != expected) return false;
+  if (chunk.finalSequence >= 0) {
+    const String path = recordingBase(base) + ".last";
+    if (!exists(path)) {
+      JsonDocument seal;
+      seal["seq"] = chunk.finalSequence;
+      if (!commitJson(path, seal)) return false;
+    }
+    meta["recording_end_seq"] = chunk.finalSequence;
+    sidecar = "";
+    if (!serializeJson(meta, sidecar)) return false;
+  }
   if (!uploadSegment(base, sidecar, meta, info.st_size)) {
     const char *code = terminalUploadRejection();
     return code && dockPresent() && recordTerminalRejection(base, code);
@@ -1065,6 +1170,12 @@ bool sendDeviceStatus(int queued) {
   report["recording_enabled"] = deviceSettings.enabled && !recordingPaused;
   report["recording_active"] = capturing;
   report["drain_kib_s"] = drainThroughput();
+  if (uploadQueueLoaded) {
+    report["drain_total"] = drainTotal;
+    report["drain_processed"] = drainSent;
+    report["speech_pending"] = drainSpeechPending;
+    report["speech_processed"] = drainSpeechSent;
+  }
   report["recorded_while_undocked"] = recordedThisWear;
   report["storage_full"] = storageFull || storageStoppedThisWear;
   if (batterySense && (batteryGuard.low() || CapturePolicy::BatteryGuard::validReading(undockedMv)))
@@ -1211,11 +1322,9 @@ void dockTick() {
   const bool periodicStatus = Config::useTls && draining && dockTransfer.statusDue(now);
   if (!retryReady && !periodicStatus) return;
 
-  String queued;
-  unsigned queueCount = 0;
-  const int64_t scanStart = esp_timer_get_time();
-  const bool scanned = mounted && nextUploadPath(queued, &queueCount);
-  const int64_t scanUs = esp_timer_get_time() - scanStart;
+  if (!uploadQueueLoaded && mounted) uploadQueueLoaded = loadUploadQueue();
+  const bool scanned = uploadQueueLoaded;
+  const unsigned queueCount = uploadQueue.size();
   if (!scanned) {
     if (retryReady) {
       uploadFault = true;
@@ -1239,8 +1348,8 @@ void dockTick() {
       return;
     }
     if (!retryReady) return;
-    if (usbBench) Serial.printf("Queue scan: %lu us, %u pending chunks\n", (unsigned long)scanUs, queueCount);
-    uploadFault = !sendNext(queued);
+    uploadFault = !sendNext(uploadQueue.front());
+    advanceUploadQueue(!uploadFault);
     if (uploadFault) dockTransfer.defer(millis());
     else dockTransfer.chunkProcessed();
     return;
@@ -1420,6 +1529,8 @@ void loop() {
     uploadFault = false;
     recordedThisWear = storageStoppedThisWear = false;
     if (storageFull) checkCaptureSpace(chunkBytes());
+    uploadQueue.clear();
+    uploadQueue.shrink_to_fit();
     Serial.println("Undocked.");
   }
   if (signal && !docked) {
@@ -1447,6 +1558,9 @@ void loop() {
       lastNetworkAction = millis() - wifiRetryMs;
       dockTransfer = {};
       resetDrainThroughput();
+      uploadQueue.clear();
+      uploadQueueLoaded = false;
+      drainTotal = drainSent = drainSpeechPending = drainSpeechSent = 0;
       initialSettingsAttempted = false;
       wifiAttempts = 0;
       Serial.println("Docked.");

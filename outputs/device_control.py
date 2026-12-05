@@ -64,6 +64,10 @@ class DeviceStatus(DeviceEnvelope):
     rejected_count: Offset | None = None
     unrecovered_count: Offset | None = None
     drain_kib_s: Offset | None = None
+    drain_total: Offset | None = None
+    drain_processed: Offset | None = None
+    speech_pending: Offset | None = None
+    speech_processed: Offset | None = None
     reset_reason: Annotated[str, Field(pattern=r"^[A-Z0-9_]{1,32}$")] | None = None
     reset_count: Offset | None = None
     last_rejected_code: Annotated[str, Field(pattern=r"^[A-Z0-9_]{1,64}$")] | None = None
@@ -101,7 +105,8 @@ def save_status(store, model):
         previous = connection.execute(
             "SELECT sent_ms,payload FROM device_status WHERE device_id=?", (model.device_id,)
         ).fetchone()
-        optional = ("recorded_while_undocked", "uploading", "storage_full", "low_battery", "segment_source", "unrecovered_count", "drain_kib_s")
+        optional = ("recorded_while_undocked", "uploading", "storage_full", "low_battery", "segment_source", "unrecovered_count", "drain_kib_s",
+                    "drain_total", "drain_processed", "speech_pending", "speech_processed")
         fields = model.model_dump(exclude={key for key in optional if getattr(model, key) is None})
         if model.dock_id is None and model.dock_started_ms is None:
             del fields["dock_id"], fields["dock_started_ms"]

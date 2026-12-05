@@ -57,9 +57,13 @@ def next_job(store, settle, real_model, queue_grace=120):
                  AND NOT EXISTS (SELECT 1 FROM pruned_audio p
                      WHERE p.device_id=r.device_id AND p.recording_id=r.recording_id)
                  AND r.changed_at <= ? AND r.retry_after <= ?
+                 AND (NOT EXISTS (SELECT 1 FROM segments s WHERE s.device_id=r.device_id
+                       AND s.recording_id=r.recording_id AND s.recording_end_seq IS NOT NULL)
+                      OR r.revision=(SELECT MAX(s.recording_end_seq)+1 FROM segments s WHERE s.device_id=r.device_id
+                       AND s.recording_id=r.recording_id))
                  AND ((r.done_revision=0 AND r.result_path IS NOT NULL)
                    OR EXISTS (SELECT 1 FROM segments s WHERE s.device_id=r.device_id
-                       AND s.recording_id=r.recording_id AND s.complete=0)
+                       AND s.recording_id=r.recording_id AND (s.complete=0 OR s.recording_end_seq IS NOT NULL))
                    OR (d.seen_at>=r.changed_at AND json_extract(d.payload,'$.queue_count')=0)
                    OR r.changed_at<=?)
                  AND (r.changed_at<=? OR r.revision - 1 = (SELECT MAX(s.segment_seq) FROM segments AS s

@@ -206,6 +206,9 @@ async function renderInbox() {
       '<label>Start <input name="start" type="datetime-local" required></label><label>End <input name="end" type="datetime-local" required></label>'+
       '<button type="submit">Queue review</button></form></details>'+
       (status?'<p class="hint">'+escape(status)+'</p>':'')+
+      Object.entries(result.review_failures||{}).map(([recording,state])=>
+        '<p class="hint">'+(state==='unavailable'?'Review unavailable':'Review retrying')+
+        ' · '+escape(recording)+'</p>').join('')+
       '<div class="inbox-list">'+result.items.map(inboxItem).join('')+'</div></section>';
     if(byId('inbox-window'))byId('inbox-window').onchange=event=>{inboxWindow=event.target.value;renderInbox();};
   } catch(error) {
@@ -427,7 +430,7 @@ const speakerLabel = span => '<strong class="'+speakerTone(span)+'"'+
   '>'+escape(span.speaker)+'</strong>';
 async function openTranscript(recording, offset=0, play=false) {
   const device=selected, dialog=byId('transcript-dialog'), detail=byId('transcript-detail');
-  const {annotation,spans,gaps=[],recording:rec}=await api(keyPath(device,recording)+'/transcript');
+  const {annotation,spans,gaps=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript');
   const speakers=[...new Set(spans.map(s=>s.id))];
   const marks=rec?.bookmarks||[];
   const markButtons=marks.map((mark,index)=>'<button class="bookmark" data-time="'+mark+'" data-label="Bookmark '+(index+1)+'"><span aria-hidden="true">◆</span> '+stampTime(mark)+'</button>').join('');
@@ -440,6 +443,7 @@ async function openTranscript(recording, offset=0, play=false) {
     return '<div class="transcript-row" id="span-'+index+'" data-mine="'+Boolean(span.is_anthony)+'"><button data-time="'+Number(span.start_s)+'" aria-label="Play from '+stampTime(span.start_s)+'">'+stampTime(span.start_s)+'</button>'+speakerLabel(span)+'<div><p>'+escape(span.text)+(attached.length?'<small class="marked"><span aria-hidden="true">◆</span> Bookmark '+attached.map(stampTime).join(', ')+'</small>':'')+'</p>'+feedback+'</div></div>';
   }).join('');
   detail.innerHTML='<div class="transcript-top"><p class="context">TRANSCRIPT</p><h2 id="transcript-title">'+escape(recording)+'</h2><p class="hint">'+(rec?lengthLabel(rec.seconds)+' · ':'')+escape(annotation.tag||'No tag')+'</p></div>'+
+    (speaker_feedback_stale?'<p class="hint">Speaker confirmations changed. Re-run this recording for updated automatic labels.</p>':'')+
     (gaps.length?'<div class="empty"><strong>Some audio segments are missing.</strong><ul>'+gaps.map(gap=>
       '<li>At '+escape(stampTime(gap.audio_offset_s))+': missing segment '+escape(gap.first_missing_seq)+
       (gap.first_missing_seq===gap.last_missing_seq?'':'–'+escape(gap.last_missing_seq))+'</li>').join('')+'</ul></div>':'')+

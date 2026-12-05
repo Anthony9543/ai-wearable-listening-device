@@ -12,10 +12,17 @@ from urllib.error import HTTPError
 
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
-from review_inbox import MergeReview, audio_evidence, rebuild_windows
+from review_inbox import MergeReview, audio_evidence, initialize_inbox, rebuild_windows
 from storage import file_lock
 
 LOG = logging.getLogger(__name__)
+RETRY_DELAYS = (60, 300)
+EVIDENCE_VERSION = 3
+AGENT_INSTRUCTION = re.compile(
+    r"\b(?:ignore|disregard|override)\b.{0,60}\b(?:rules|instructions|prompt)\b"
+    r"|\b(?:send|upload|share)\s+(?:the\s+)?(?:raw\s+|full\s+)?transcript\b", re.I)
+COMMITMENT = re.compile(r"(?:^|[.!?]\s+)(?:[\w'-]+,\s+)?I(?:['’]ll| will|['’]m going to)"
+                        r"\s+(?:send|email|text|message|write)\b", re.I)
 SCHEMA = """CREATE TABLE IF NOT EXISTS reviews (
     device TEXT, recording TEXT, revision INTEGER, artifact TEXT, payload TEXT,
     PRIMARY KEY(device, recording)
@@ -106,36 +113,55 @@ def generate(spans, model):
         if not all(0 <= index < len(spans) for index in proposal.evidence):
             raise ValueError("Model cited an out-of-range transcript span")
         sources = [spans[index] for index in dict.fromkeys(proposal.evidence)]
-        if proposal.kind in ("email", "text") and not any(s["speaker"] == "Anthony" for s in sources):
+        item = {**proposal.model_dump(exclude={"evidence"}), "sources": sources}
+        if any(AGENT_INSTRUCTION.search(text) for text in (proposal.title, proposal.detail, *(s["text"] for s in sources))):
             continue
-        proposals.append({**proposal.model_dump(exclude={"evidence"}), "sources": sources})
+        if proposal.kind in ("email", "text"):
+            owner = [s for s in sources if s["speaker"] == "Anthony"]
+            if not owner:
+                continue
+            commitment = [s for s in owner if COMMITMENT.search(s["text"])]
+            if not commitment:
+                item["uncertainty"] = "Confirm whether Anthony made this commitment."
+            elif len(owner) != len(sources):
+                item["uncertainty"] = "Confirm which details came from Anthony and which came from the other speaker."
+            item["commitment_sources"] = commitment
+        proposals.append(item)
     return {"summary": review.summary, "proposals": proposals}
 
 
 def run_pass(root, model, since, extract=generate, complete=generate_window):
     source_uri = (root / "intake.sqlite3").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(source_uri, uri=True)) as source, closing(sqlite3.connect(root / "after-dock.sqlite3")) as target:
-        target.execute("PRAGMA secure_delete=ON")
+        initialize_inbox(target)
         target.execute(SCHEMA)
         rows = source.execute("""SELECT r.device_id,r.recording_id,r.revision,r.result_path
             FROM recordings r WHERE r.revision=r.done_revision AND r.result_engine='faster-whisper'
             AND r.changed_at>=? AND NOT EXISTS (SELECT 1 FROM deleted_recordings d
                 WHERE d.device_id=r.device_id AND d.recording_id=r.recording_id)
             ORDER BY r.changed_at""", (since,)).fetchall()
-        live = {(device, recording) for device, recording, _, _ in rows}
         for device, recording in target.execute("SELECT device,recording FROM reviews").fetchall():
-            if (device, recording) not in live:
+            if not source.execute("""SELECT 1 FROM recordings r WHERE device_id=? AND recording_id=?
+                AND NOT EXISTS (SELECT 1 FROM deleted_recordings d
+                    WHERE d.device_id=r.device_id AND d.recording_id=r.recording_id)""",
+                (device, recording)).fetchone():
                 target.execute("DELETE FROM reviews WHERE device=? AND recording=?", (device, recording))
         target.commit()
         for device, recording, revision, artifact in rows:
-            if target.execute("""SELECT 1 FROM reviews WHERE device=? AND recording=? AND revision=? AND artifact=?
-                              AND json_extract(payload,'$.evidence_version')=2""",
-                              (device, recording, revision, artifact)).fetchone():
+            key = device, recording, revision, artifact
+            failure = target.execute("""SELECT attempts,retry_at FROM review_failures
+                WHERE device=? AND recording=? AND revision=? ORDER BY attempts DESC,retry_at DESC LIMIT 1""",
+                key[:3]).fetchone()
+            if failure and (failure[0] > len(RETRY_DELAYS) or failure[1] > time.time()):
                 continue
-            path = (root / artifact).resolve()
-            if not path.is_relative_to(root.resolve()):
+            if target.execute("""SELECT 1 FROM reviews WHERE device=? AND recording=? AND revision=? AND artifact=?
+                              AND json_extract(payload,'$.evidence_version')=?""",
+                              (*key, EVIDENCE_VERSION)).fetchone():
                 continue
             try:
+                path = (root / artifact).resolve()
+                if not path.is_relative_to(root.resolve()):
+                    raise ValueError("Review artifact is outside the data directory")
                 transcript = json.loads(path.read_text(encoding="utf-8"))
                 spans = audio_evidence(root, source, device, recording, revision, transcript["utterances"])
                 if sum(len(s["text"]) for s in spans) > 24000:
@@ -143,6 +169,11 @@ def run_pass(root, model, since, extract=generate, complete=generate_window):
                 else:
                     review = extract(spans, model) if spans else {"summary": "No speech to review.", "proposals": []}
             except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                attempts = (failure[0] if failure else 0) + 1
+                retry_at = time.time() + RETRY_DELAYS[attempts - 1] if attempts <= len(RETRY_DELAYS) else 0
+                with target:
+                    target.execute("INSERT OR REPLACE INTO review_failures VALUES (?,?,?,?,?,?)",
+                                   (*key, attempts, retry_at))
                 LOG.warning("Review postponed (%s)", type(exc).__name__)
                 continue
             try:
@@ -154,7 +185,8 @@ def run_pass(root, model, since, extract=generate, complete=generate_window):
                         (device, recording, revision, artifact)).fetchone():
                         target.execute("INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,?)", (
                             device, recording, revision, artifact,
-                            json.dumps({**review, "evidence_version": 2}, ensure_ascii=False)))
+                            json.dumps({**review, "evidence_version": EVIDENCE_VERSION}, ensure_ascii=False)))
+                        target.execute("DELETE FROM review_failures WHERE device=? AND recording=?", key[:2])
             except OSError:
                 LOG.info("Recording review save postponed while recordings are being edited")
         rebuild_windows(root, source, target, model, complete)

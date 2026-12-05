@@ -23,7 +23,7 @@ import uvicorn
 
 from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
-from storage import Store, file_lock, stable_id
+from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, stable_id
 from dashboard_review import alerts, retention
 from review_inbox import Decision, ManualRange, decide, list_inbox, purge_sources, queue_range
 
@@ -351,9 +351,12 @@ class DashboardStatus:
             row = db.execute("SELECT seen_at,payload FROM device_status WHERE device_id=?", (device,)).fetchone()
             last_upload = db.execute("SELECT MAX(ingested_at) FROM segments WHERE device_id=?", (device,)).fetchone()[0]
             paused = bool(db.execute("SELECT paused FROM worker_control WHERE id=1").fetchone()[0])
-        review_version = None
-        with suppress(OSError):
-            review_version = str((self.store.root / "after-dock.sqlite3").stat().st_mtime_ns)
+        versions = []
+        for name in ("after-dock.sqlite3", "after-dock.sqlite3-wal"):
+            with suppress(OSError):
+                stat = (self.store.root / name).stat()
+                versions.append(f"{stat.st_mtime_ns}:{stat.st_size}")
+        review_version = "/".join(versions) or None
         return {"intake_up":self.available, "storage_bytes":self.used, "review_version":review_version,
                 "device":json.loads(row["payload"]) if row else None, "seen_at":row["seen_at"] if row else last_upload,
                 "last_upload":last_upload, "worker":worker_state(self.store,paused)}
@@ -761,7 +764,13 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 "SELECT marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq",(device,recording))
                 for mark in json.loads(part["marks"])]
         artifact = sidecar(store.root / row["result_path"]) if row["result_path"] else {}
+        stale_feedback = False
+        if artifact.get("speaker_feedback_hash"):
+            with store.connect() as db:
+                stale_feedback = artifact["speaker_feedback_hash"] != speaker_feedback_hash(
+                    confirmed_speaker_rows(db, device, recording))
         return {"annotation":annotation,"spans":transcript(store,row,annotation["speakers"],annotation.get("anthony_passages", ())),
+                "speaker_feedback_stale": stale_feedback,
                 "gaps":artifact.get("gaps", []),
                 "recording":{"seconds":session[0] if session else 0,"bookmarks":bookmarks,
                              "playable":bool(row["result_path"] and row["done_revision"]==row["revision"] and not pruned)}}

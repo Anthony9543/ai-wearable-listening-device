@@ -110,6 +110,24 @@ def stable_id(*parts):
     return sha256(json.dumps(parts, separators=(",", ":")).encode("ascii"))
 
 
+def confirmed_speaker_rows(db, device, excluded):
+    return db.execute("""SELECT r.recording_id,r.result_path,a.payload
+        FROM recording_annotations a JOIN recordings r USING(device_id,recording_id)
+        WHERE r.device_id=? AND r.recording_id<>? AND r.revision=r.done_revision
+          AND r.result_engine='faster-whisper' AND json_array_length(a.payload,'$.anthony_passages')>0
+          AND NOT EXISTS (SELECT 1 FROM deleted_recordings d WHERE d.device_id=r.device_id
+                          AND d.recording_id=r.recording_id)
+          AND NOT EXISTS (SELECT 1 FROM pruned_audio p WHERE p.device_id=r.device_id
+                          AND p.recording_id=r.recording_id)
+        ORDER BY r.changed_at DESC,r.recording_id LIMIT 24""", (device, excluded)).fetchall()
+
+
+def speaker_feedback_hash(rows):
+    return stable_id(*sorted((recording, artifact, sorted(
+        (p["start_s"], p["end_s"], p["text"]) for p in json.loads(payload)["anthony_passages"]
+    )) for recording, artifact, payload in rows))
+
+
 @contextmanager
 def file_lock(path):
     with path.open("a+b") as handle:

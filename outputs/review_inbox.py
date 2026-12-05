@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -16,6 +17,7 @@ from storage import file_lock
 
 LOG = logging.getLogger(__name__)
 MAX_BATCH_BYTES = 16_000
+REVIEW_MAX_ATTEMPTS = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_windows (
     id TEXT PRIMARY KEY, device TEXT NOT NULL, kind TEXT NOT NULL,
@@ -34,6 +36,15 @@ CREATE TABLE IF NOT EXISTS inbox_audit (
 CREATE TABLE IF NOT EXISTS inbox_item_sources (
     device TEXT NOT NULL, recording TEXT NOT NULL, window_id TEXT NOT NULL, item_id TEXT NOT NULL,
     PRIMARY KEY(device,recording,window_id,item_id)
+);
+CREATE TABLE IF NOT EXISTS inbox_item_identity (
+    window_id TEXT NOT NULL, item_id TEXT NOT NULL, identity TEXT NOT NULL,
+    PRIMARY KEY(window_id,item_id)
+);
+CREATE TABLE IF NOT EXISTS review_failures (
+    device TEXT NOT NULL, recording TEXT NOT NULL, revision INTEGER NOT NULL, artifact TEXT NOT NULL,
+    attempts INTEGER NOT NULL, retry_at REAL NOT NULL,
+    PRIMARY KEY(device,recording,revision,artifact)
 );
 """
 
@@ -86,15 +97,21 @@ def normalized(value):
 
 @contextmanager
 def inbox_db(root):
-    db = sqlite3.connect(root / "after-dock.sqlite3")
+    db = sqlite3.connect(root / "after-dock.sqlite3", timeout=15)
     try:
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA secure_delete=ON")
-        db.executescript(SCHEMA)
+        initialize_inbox(db)
         with db:
             yield db
     finally:
         db.close()
+
+
+def initialize_inbox(db):
+    db.execute("PRAGMA busy_timeout=15000")
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA secure_delete=ON")
+    db.executescript(SCHEMA)
 
 
 def audio_evidence(root, source, device, recording, revision, utterances):
@@ -137,10 +154,19 @@ def audio_evidence(root, source, device, recording, revision, utterances):
 
 
 def queue_range(root, device, requested):
-    window = digest([device, "manual", requested.start, requested.end])
+    start = math.floor(requested.start / 60) * 60
+    end = math.ceil(requested.end / 60) * 60
+    window = digest([device, "manual", start, end])
     with inbox_db(root) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if end - start > 7 * 86400:
+            raise Rejected(422, "RANGE_TOO_LONG", "Choose a range of up to seven days at minute precision")
+        if not db.execute("SELECT 1 FROM review_windows WHERE id=?", (window,)).fetchone() and db.execute(
+            "SELECT COUNT(*) FROM review_windows WHERE device=? AND kind='manual'", (device,)
+        ).fetchone()[0] >= 200:
+            raise Rejected(409, "REVIEW_RANGE_LIMIT", "This device has reached its 200 manual review ranges")
         db.execute("INSERT OR IGNORE INTO review_windows(id,device,kind,start,end) VALUES (?,?,'manual',?,?)",
-                   (window, device, requested.start, requested.end))
+                   (window, device, start, end))
     return window
 
 
@@ -186,7 +212,13 @@ def window_candidates(target, device, kind, start, end, current):
                     sources.append({**span, "artifact": artifact})
             if sources and (proposal["kind"] not in ("email", "text")
                             or any(span["speaker"] == "Anthony" for span in sources)):
-                candidates.append({**proposal, "sources": sources})
+                candidate = {**proposal, "sources": sources}
+                if "commitment_sources" in proposal and not any(
+                    span["recording"] == direct["recording"] and span["start_s"] == direct["start_s"]
+                    for span in sources for direct in proposal["commitment_sources"]
+                ):
+                    candidate["uncertainty"] = "Confirm whether Anthony made this commitment in this review window."
+                candidates.append(candidate)
     return candidates
 
 
@@ -234,6 +266,18 @@ def counterparty_for(candidate):
     return next(iter(names)) if len(names) == 1 else ""
 
 
+def proposal_identity(proposal):
+    return [proposal["kind"], normalized(proposal.get("identity_counterparty", counterparty_for(proposal))),
+            sorted({(span["recording"], span["start_s"]) for span in
+                    proposal.get("identity_sources", proposal["sources"])})]
+
+
+def same_identity(first, second):
+    return first[:2] == second[:2] and any(
+        recording == old_recording and abs(start - old_start) <= 1
+        for recording, start in first[2] for old_recording, old_start in second[2])
+
+
 def build_items(window, device, candidates, model, complete):
     related = {}
     seconds = bytes_in = batches = 0
@@ -254,14 +298,15 @@ def build_items(window, device, candidates, model, complete):
     result = {}
     for index, candidate in enumerate(candidates):
         kind = candidate["kind"]
-        action = normalized(candidate.get("action", "")) or kind
         counterparty = normalized(counterparty_for(candidate))
-        topic = normalized(candidate.get("topic", "")) or normalized(candidate["title"])
-        item_id = digest([device, window, kind, action, counterparty, topic])
+        item_id = digest([device, window, proposal_identity(candidate)])
         uncertainty = candidate.get("uncertainty", "")
         if kind in ("email", "text") and not counterparty and not uncertainty:
             uncertainty = "Confirm the recipient."
-        item = result.setdefault(item_id, {**candidate, "uncertainty": uncertainty, "sources": {}})
+        item = result.setdefault(item_id, {**candidate, "uncertainty": uncertainty, "sources": {},
+                                           "identity_counterparty": counterparty, "identity_sources": [
+                                               {"recording": span["recording"], "start_s": span["start_s"]}
+                                               for span in candidate["sources"]]})
         for source_id in (index, *sorted(related.get(index, ()))):
             for span in candidates[source_id]["sources"]:
                 item["sources"][digest(span)] = span
@@ -279,7 +324,7 @@ def rebuild_windows(root, source, target, model, complete):
         if device not in recordings:
             recordings[device] = current_recordings(source, device)
         candidates = window_candidates(target, device, kind, start, end, recordings[device])
-        fingerprint = digest(["dock-window-v1", model, candidates])
+        fingerprint = digest(["dock-window-anchor-v1", model, candidates])
         if fingerprint == previous_hash:
             continue
         try:
@@ -299,10 +344,24 @@ def rebuild_windows(root, source, target, model, complete):
 def publish_window(target, window, device, items, fingerprint, seconds, bytes_in, batches):
     changed_at = time.time()
     with target:
+        for item, payload in target.execute("""SELECT id,proposal FROM inbox_items
+            WHERE window_id=? AND proposal IS NOT NULL""", (window,)).fetchall():
+            target.execute("INSERT OR IGNORE INTO inbox_item_identity VALUES (?,?,?)",
+                           (window, item, encode(proposal_identity(json.loads(payload)))))
+        previous = {item: json.loads(identity) for item, identity in target.execute(
+            "SELECT item_id,identity FROM inbox_item_identity WHERE window_id=?", (window,))}
+        matches = {key: [old for old, identity in previous.items() if old not in items
+                         and same_identity(proposal_identity(proposal), identity)]
+                   for key, proposal in items.items() if key not in previous}
+        items = {(matches[key][0] if len(matches.get(key, ())) == 1 and
+                  sum(matches[key][0] in candidates for candidates in matches.values()) == 1 else key): proposal
+                 for key, proposal in items.items()}
         existing = target.execute("SELECT id FROM inbox_items WHERE window_id=? AND proposal IS NOT NULL", (window,))
         target.executemany("UPDATE inbox_items SET proposal=NULL,version=version+1 WHERE window_id=? AND id=?",
                            ((window, item) for (item,) in existing.fetchall() if item not in items))
         for item_id, proposal in items.items():
+            target.execute("INSERT OR REPLACE INTO inbox_item_identity VALUES (?,?,?)",
+                           (window, item_id, encode(proposal_identity(proposal))))
             target.execute("""INSERT INTO inbox_items(window_id,id,proposal,evidence_hash,changed_at)
                 VALUES (?,?,?,?,?) ON CONFLICT(window_id,id) DO UPDATE SET
                 proposal=excluded.proposal,evidence_hash=excluded.evidence_hash,
@@ -341,11 +400,26 @@ def list_inbox(root, source, device, window):
         for row in rows:
             proposal = visible_proposal(row["proposal"], current)
             if proposal:
+                for span in proposal["sources"]:
+                    span.pop("artifact", None)
+                proposal.pop("identity_sources", None)
+                proposal.pop("identity_counterparty", None)
+                proposal.pop("commitment_sources", None)
                 items.append({**proposal, "id": row["id"], "state": row["state"], "edited_text": row["edited_text"],
                               "version": row["version"],
                               "evidence_changed": row["reviewed_hash"] is not None
                               and row["reviewed_hash"] != row["evidence_hash"]})
-    return {"windows": [dict(row) for row in windows], "selected": window, "items": items}
+        failures = review_failure_status(db, device, current)
+    return {"windows": [dict(row) for row in windows], "selected": window, "items": items, "review_failures": failures}
+
+
+def review_failure_status(db, device, current):
+    failures = {}
+    for recording, revision, attempts in db.execute("""SELECT recording,revision,MAX(attempts) FROM review_failures
+        WHERE device=? GROUP BY recording,revision""", (device,)):
+        if recording in current and current[recording][0] == revision:
+            failures[recording] = "unavailable" if attempts >= REVIEW_MAX_ATTEMPTS else "retrying"
+    return failures
 
 
 def purge_sources(root, device, recording):
@@ -355,10 +429,12 @@ def purge_sources(root, device, recording):
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='reviews'").fetchone():
             db.execute("DELETE FROM reviews WHERE device=? AND recording=?", (device, recording))
+        db.execute("DELETE FROM review_failures WHERE device=? AND recording=?", (device, recording))
         items = db.execute("SELECT window_id,item_id FROM inbox_item_sources WHERE device=? AND recording=?",
                            (device, recording)).fetchall()
         for window, item in items:
             db.execute("DELETE FROM inbox_items WHERE window_id=? AND id=?", (window, item))
+            db.execute("DELETE FROM inbox_item_identity WHERE window_id=? AND item_id=?", (window, item))
             db.execute("DELETE FROM inbox_audit WHERE window_id=? AND item_id=?", (window, item))
             db.execute("DELETE FROM inbox_item_sources WHERE window_id=? AND item_id=?", (window, item))
             db.execute("UPDATE review_windows SET fingerprint=NULL WHERE id=?", (window,))

@@ -7,6 +7,7 @@ from pathlib import Path
 import wave
 
 import numpy as np
+from storage import confirmed_speaker_rows, speaker_feedback_hash
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,8 +20,8 @@ DEFAULT_THRESHOLD = 0.55
 DEFAULT_CLUSTER_THRESHOLD = 0.5
 MIN_CONFIRMED_EXAMPLES = 5
 SHORT_MATCH_MAX_BOOST = 0.10
-MAX_FEEDBACK_RECORDINGS = 24
 MAX_FEEDBACK_PER_RECORDING = 3
+FEEDBACK_GUARD = 0.05
 
 
 def read_audio(path):
@@ -107,6 +108,8 @@ class SpeakerLabeler:
         self.cluster_threshold = cluster_threshold
         self.short_reference = None
         self.feedback_reference = None
+        self.feedback_hash = None
+        self.adapt_confirmed_speaker = False
         self.feedback_cache = {}
         short_profile = short_profile_path(voiceprint)
         if short_profile.is_file():
@@ -141,20 +144,10 @@ class SpeakerLabeler:
         """Derive a short-phrase profile from recent explicit confirmations for this device."""
         self.feedback_reference = None
         with store.connect() as db:
-            rows = db.execute("""SELECT r.recording_id, r.result_path, a.payload
-                FROM recording_annotations a JOIN recordings r USING(device_id,recording_id)
-                WHERE r.device_id=? AND r.recording_id<>? AND r.revision=r.done_revision
-                  AND r.result_engine='faster-whisper'
-                  AND json_array_length(a.payload,'$.anthony_passages')>0
-                  AND NOT EXISTS (SELECT 1 FROM deleted_recordings d WHERE d.device_id=r.device_id
-                                  AND d.recording_id=r.recording_id)
-                  AND NOT EXISTS (SELECT 1 FROM pruned_audio p WHERE p.device_id=r.device_id
-                                  AND p.recording_id=r.recording_id)
-                ORDER BY r.changed_at DESC, r.recording_id LIMIT ?""",
-                (device, current_recording, MAX_FEEDBACK_RECORDINGS)).fetchall()
+            rows = confirmed_speaker_rows(db, device, current_recording)
+        self.feedback_hash = speaker_feedback_hash(rows)
         vectors = []
         next_cache = {}
-        recording_count = 0
         for recording, artifact, payload in rows:
             passages = json.loads(payload)["anthony_passages"]
             key = (device, recording, artifact, hashlib.sha256(payload.encode()).digest())
@@ -165,12 +158,13 @@ class SpeakerLabeler:
             except (OSError, ValueError, KeyError, TypeError, wave.Error):
                 continue
             next_cache[key] = samples
-            if samples:
-                recording_count += 1
-                vectors.extend(samples)
+            vectors.extend((recording, sample) for sample in samples)
         self.feedback_cache = next_cache
-        if recording_count >= 2 and len(vectors) >= MIN_CONFIRMED_EXAMPLES:
-            self.feedback_reference = unit(np.mean(vectors, axis=0))
+        if len(vectors) >= MIN_CONFIRMED_EXAMPLES:
+            center = unit(np.mean([vector for _, vector in vectors], axis=0))
+            inliers = [(recording, vector) for recording, vector in vectors if cosine(vector, center) >= 0.8]
+            if len(inliers) >= MIN_CONFIRMED_EXAMPLES and len({recording for recording, _ in inliers}) >= 2:
+                self.feedback_reference = unit(np.mean([vector for _, vector in inliers], axis=0))
 
     def feedback_embeddings(self, root, artifact, passages):
         folder = root / "processed"
@@ -187,7 +181,13 @@ class SpeakerLabeler:
             if (stream.getframerate(), stream.getnchannels(), stream.getsampwidth()) != (RATE, 1, 2):
                 return []
             for start, end, text in sorted({(p["start_s"], p["end_s"], p["text"]) for p in passages}):
-                if not MIN_TURN <= end - start <= 2.5 or (start, end, text) not in stamps:
+                matches = [(left, right) for left, right, words in stamps
+                           if words.strip().casefold() == text.strip().casefold()
+                           and abs(left - start) <= .5 and abs(right - end) <= .5]
+                if len(matches) != 1:
+                    continue
+                start, end = matches[0]
+                if not MIN_TURN <= end - start <= 2.5:
                     continue
                 if len({turn["cluster"] for turn in result.get("speaker_turns", ())
                         if turn["start_s"] < end and turn["end_s"] > start}) > 1:
@@ -202,7 +202,7 @@ class SpeakerLabeler:
                     vector = self.embedder.embedding(audio)
                 except ValueError:
                     continue
-                if cosine(vector, self.reference) >= self.threshold - SHORT_MATCH_MAX_BOOST:
+                if cosine(vector, self.reference) >= self.threshold - FEEDBACK_GUARD:
                     verified.append((start, end, vector))
                 if len(verified) >= MAX_FEEDBACK_PER_RECORDING:
                     break

@@ -21,7 +21,7 @@ SPANS = [{"start_s": i * 2.0, "end_s": i * 2.0 + 1.5, "text": f"Sample {i}."}
 
 class SyntheticEmbedder:
     def embedding(self, audio):
-        return unit([0.50, 0.866]) if np.mean(audio) > 0 else unit([0.10, -0.995])
+        return unit([0.51, 0.86]) if np.mean(audio) > 0 else unit([0.49, -0.872])
 
 
 def seed(store, recording, amplitude):
@@ -42,7 +42,7 @@ def seed(store, recording, amplitude):
 
 def run(root):
     store = Store(root)
-    for recording, amplitude in (("one", 1000), ("two", 1000), ("other", -1000)):
+    for recording, amplitude in (("one", 1000), ("two", 1000), ("other", -1000), ("fresh", 1000)):
         seed(store, recording, amplitude)
     labeler = SpeakerLabeler.__new__(SpeakerLabeler)
     labeler.embedder = SyntheticEmbedder()
@@ -77,11 +77,16 @@ def run(root):
         labeler.use_confirmed_feedback(store, DEVICE, "fresh")
         assert classify(1)["speaker_source"] == "confirmed_feedback"
         assert classify(-1)["speaker"] == "Unknown"
+        artifact = root / "processed" / "fresh" / "fixture.json"
+        artifact.write_text(json.dumps({**json.loads(artifact.read_text(encoding="utf-8")),
+                                       "speaker_feedback_hash": labeler.feedback_hash}), encoding="utf-8")
+        assert not client.get(url("fresh", "transcript")).json()["speaker_feedback_stale"]
         other = Turn(0, 1.5, 1, "Other 1")
         assert classify(1, turns=[other])["speaker"] == "Unknown"
         assert classify(1, "Other 1", [other])["speaker"] == "Other 1"
         for span in SPANS[:2]:
             client.put(path, headers=HEADERS, json={**span, "confirmed": False}).raise_for_status()
+        assert client.get(url("fresh", "transcript")).json()["speaker_feedback_stale"]
         labeler.use_confirmed_feedback(store, DEVICE, "fresh")
         assert labeler.feedback_reference is None
         client.put(path, headers=HEADERS, json=SPANS[0]).raise_for_status()

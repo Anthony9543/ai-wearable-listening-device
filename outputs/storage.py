@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS dock_boundaries (
     PRIMARY KEY(device_id,dock_id)
 );
 CREATE INDEX IF NOT EXISTS dock_boundary_order ON dock_boundaries(device_id,started_ms);
+CREATE TABLE IF NOT EXISTS dock_boundary_ambiguities (
+    device_id TEXT NOT NULL, boot_id TEXT NOT NULL, observed_ms INTEGER NOT NULL,
+    PRIMARY KEY(device_id,boot_id)
+);
 CREATE TABLE IF NOT EXISTS device_settings (
     device_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(device_id, revision)

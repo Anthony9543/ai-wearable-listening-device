@@ -39,6 +39,7 @@ class DeviceStatus(DeviceEnvelope):
     docked: bool
     dock_id: Identifier | None = None
     dock_started_ms: Offset | None = None
+    dock_boundary_unknown: Literal[True] | None = None
     charging: bool | None
     charge_state: Literal["charging", "done", "fault", "not_docked", "bench"] | None = None
     bench: bool = False
@@ -95,6 +96,10 @@ def save_status(store, model):
         fields = model.model_dump()
         if model.dock_id is None and model.dock_started_ms is None:
             del fields["dock_id"], fields["dock_started_ms"]
+        if model.dock_boundary_unknown is None:
+            del fields["dock_boundary_unknown"]
+        elif not model.docked or "dock_id" in fields:
+            raise Rejected(422, "INVALID_DOCK_BOUNDARY", "An unknown boundary requires a docked report without an ID")
         payload = json.dumps(fields, separators=(",", ":"), ensure_ascii=False)
         if previous and model.sent_at_ms <= previous["sent_ms"]:
             if model.sent_at_ms == previous["sent_ms"] and payload == previous["payload"]:
@@ -102,6 +107,9 @@ def save_status(store, model):
             raise Rejected(409, "STALE_STATUS", "A newer status is already stored")
         if latest(connection, model.device_id, model.applied_revision) is None and model.last_error != "SETTINGS_REVISION_REGRESSED":
             raise Rejected(409, "UNKNOWN_SETTINGS_REVISION", "Settings revision is unavailable")
+        if model.dock_boundary_unknown:
+            connection.execute("INSERT OR IGNORE INTO dock_boundary_ambiguities VALUES (?,?,?)",
+                               (model.device_id, model.boot_id, model.sent_at_ms))
         if "dock_id" in fields:
             if (not model.docked or model.dock_id is None or model.dock_started_ms is None
                     or not 0 < model.dock_started_ms <= model.sent_at_ms):

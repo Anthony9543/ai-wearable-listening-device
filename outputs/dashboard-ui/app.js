@@ -161,20 +161,28 @@ function settings(device) {
     +'</div><div class="settings-foot"><button type="submit" class="primary">Queue settings</button><span class="hint">Applies after the device drains its upload queue.</span></div></form>';
 }
 function viewName() {
-  const choice=location.hash.slice(1);
+  const choice=location.hash.slice(1).split('?')[0];
   return Object.hasOwn(views,choice)?choice:'home';
 }
 let inboxWindow, inboxRequest=0;
-const proposalKinds={note:'Note',text:'Text draft',email:'Email draft',assignment:'Assignment plan'};
+const proposalKinds={note:'Highlight',decision:'Decision',question:'Open question',follow_up:'Follow-up',text:'Text draft',email:'Email draft',assignment:'Assignment plan'};
+const handoffLabels={waiting:'Waiting locally',pending:'Pending in Hermes',held:'Held in Hermes',saved:'Saved in Hermes',declined:'Declined in Hermes'};
+const inboxGroups=[
+  ['What mattered',['note','decision','question']],
+  ['What I said I’d do',['follow_up']],
+  ['Ready to review',['text','email','assignment']],
+];
 function inboxItem(item) {
   return '<article class="inbox-card" data-item="'+escape(item.id)+'" data-version="'+item.version+'">'+
-    '<div class="review-row">'+badge(proposalKinds[item.kind])+badge(({pending:'Pending',kept:'Kept',dismissed:'Dismissed'})[item.state])+'</div>'+
+    '<div class="review-row">'+badge(proposalKinds[item.kind])+badge(({pending:'Pending',kept:'Kept',dismissed:'Dismissed'})[item.state])+
+    (handoffLabels[item.handoff_state]?badge(handoffLabels[item.handoff_state]):'')+'</div>'+
     '<h3>'+escape(item.title)+'</h3>'+
     (item.evidence_changed?'<p class="inbox-uncertainty">Evidence changed after your decision.</p>':'')+
-    (item.uncertainty?'<p class="inbox-uncertainty">'+escape(item.uncertainty)+'</p>':'')+
+    (item.uncertainty?'<p class="inbox-uncertainty"><strong>Needs check</strong> '+escape(item.uncertainty)+'</p>':'')+
     '<p class="review-draft">'+escape(item.edited_text??item.detail)+'</p>'+
     '<details><summary>Evidence ('+item.sources.length+')</summary><ul class="inbox-evidence">'+item.sources.map(source=>
-      '<li><button data-transcript="'+escape(source.recording)+'" data-offset="'+Number(source.start_s)+'">'+
+      '<li><button data-transcript="'+escape(source.recording)+'" data-offset="'+Number(source.start_s)+'"'+
+       (source.playable?' data-citation="'+escape(source.citation)+'"':'')+'>'+
        (source.playable?'Open audio at ':'Open transcript at ')+escape(stampTime(source.start_s))+'</button> '+
        '<strong>'+escape(source.speaker)+'</strong><br><small>'+escape(source.text)+
        (source.segments.some(segment=>segment.time_uncertain)?' · Recording time estimated from upload':'')+'</small></li>'
@@ -197,6 +205,9 @@ async function renderInbox() {
       !current.rebuilt_at?'Queued for the local review worker.':
       result.items.length?'':'No suggestions from the completed recordings in this range.';
     content.innerHTML='<section class="panel inbox-panel">'+
+      '<div class="review-row"><button id="handoff-toggle" type="button">'+
+      (result.handoff_paused?'Resume Hermes handoff':'Pause Hermes handoff')+'</button>'+
+      (!result.handoff_configured?'<span class="hint">Waiting for a compatible local Hermes adapter.</span>':'')+'</div>'+
       (result.windows.length?'<label>Review window <select id="inbox-window">'+result.windows.map(window=>
         '<option value="'+escape(window.id)+'"'+(window.id===inboxWindow?' selected':'')+'>'+
         (window.kind==='dock'?'Dock session':'Manual range')+' · '+escape(stamp(window.start))+' – '+escape(stamp(window.end))+'</option>').join('')+
@@ -205,12 +216,20 @@ async function renderInbox() {
       '<details class="inbox-range"><summary>Review a time range</summary><form id="inbox-range-form" class="review-row">'+
       '<label>Start <input name="start" type="datetime-local" required></label><label>End <input name="end" type="datetime-local" required></label>'+
       '<button type="submit">Queue review</button></form></details>'+
+      (getDevice()?.status?.dock_boundary_unknown?
+        '<p class="hint">The board could not confirm this dock boundary. Review a time range if a session is missing.</p>':'')+
       (status?'<p class="hint">'+escape(status)+'</p>':'')+
       Object.entries(result.review_failures||{}).map(([recording,state])=>
         '<p class="hint">'+(state==='unavailable'?'Review unavailable':'Review retrying')+
         ' · '+escape(recording)+'</p>').join('')+
-      '<div class="inbox-list">'+result.items.map(inboxItem).join('')+'</div></section>';
+      inboxGroups.map(([title,kinds])=>{
+        const items=result.items.filter(item=>kinds.includes(item.kind));
+        return items.length?'<section><h2>'+escape(title)+'</h2><div class="inbox-list">'+
+          items.map(inboxItem).join('')+'</div></section>':'';
+      }).join('')+'</section>';
     if(byId('inbox-window'))byId('inbox-window').onchange=event=>{inboxWindow=event.target.value;renderInbox();};
+    byId('handoff-toggle').onclick=()=>api('/api/hermes/task-handoff','PUT',{paused:!result.handoff_paused})
+      .then(renderInbox).catch(error=>showNotice(error.message,true));
   } catch(error) {
     if(request===inboxRequest&&viewName()==='inbox')showNotice(error.message,true);
   }
@@ -364,7 +383,7 @@ content.addEventListener('click', event=>{
                  (button.parts.at(-1).end-button.parts[0].start);
       offset=(button.parts.find(part=>time<part.end) || button.parts.at(-1)).offset;
     }
-    openTranscript(button.dataset.transcript,offset).catch(error=>showNotice(error.message,true));
+    openTranscript(button.dataset.transcript,offset,false,button.dataset.citation).catch(error=>showNotice(error.message,true));
   } else if (button.dataset.window) {
     const minutes=Number(button.dataset.window), device=selected;
     confirmReview('Delete every recording overlapping the last '+minutes+' minutes for '+device+'? Later uploads with matching trusted timestamps will also be discarded.',()=>api('/api/privacy/'+encodeURIComponent(device),'POST',{minutes,confirm:true}));
@@ -428,9 +447,11 @@ const speakerLabel = span => '<strong class="'+speakerTone(span)+'"'+
   (span.speaker_source==='owner_confirmed'?' title="Confirmed by you"':
     Number.isFinite(span.speaker_score)?' title="Anthony cosine score '+span.speaker_score.toFixed(3)+'"':'')+
   '>'+escape(span.speaker)+'</strong>';
-async function openTranscript(recording, offset=0, play=false) {
-  const device=selected, dialog=byId('transcript-dialog'), detail=byId('transcript-detail');
-  const {annotation,spans,gaps=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript');
+async function openTranscript(recording, offset=0, play=false, citation=null, device=selected) {
+  const dialog=byId('transcript-dialog'), detail=byId('transcript-detail');
+  const query=citation?'?citation='+encodeURIComponent(citation):'';
+  const {annotation,spans,gaps=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript'+query);
+  if(citation&&!rec?.playable)throw new Error('Source audio unavailable');
   const speakers=[...new Set(spans.map(s=>s.id))];
   const marks=rec?.bookmarks||[];
   const markButtons=marks.map((mark,index)=>'<button class="bookmark" data-time="'+mark+'" data-label="Bookmark '+(index+1)+'"><span aria-hidden="true">◆</span> '+stampTime(mark)+'</button>').join('');
@@ -447,7 +468,7 @@ async function openTranscript(recording, offset=0, play=false) {
     (gaps.length?'<div class="empty"><strong>Some audio segments are missing.</strong><ul>'+gaps.map(gap=>
       '<li>At '+escape(stampTime(gap.audio_offset_s))+': missing segment '+escape(gap.first_missing_seq)+
       (gap.first_missing_seq===gap.last_missing_seq?'':'–'+escape(gap.last_missing_seq))+'</li>').join('')+'</ul></div>':'')+
-    (rec?.playable?'<audio controls preload="metadata" src="'+escape(keyPath(device,recording)+'/audio')+'" aria-label="Transcript audio"></audio>':'<p class="empty">Audio unavailable. You can still read any saved transcript.</p>')+
+    (rec?.playable?'<audio controls preload="metadata" src="'+escape(keyPath(device,recording)+'/audio'+query)+'" aria-label="Transcript audio"></audio>':'<p class="empty">Audio unavailable. You can still read any saved transcript.</p>')+
     (markButtons?'<div class="transcript-marks"><h3>Jump to bookmark</h3><div class="marks">'+markButtons+'</div></div>':'')+
     (spans.some(span=>span.is_anthony!==undefined)?'<label class="speaker-filter"><input type="checkbox" id="transcript-mine"> Moments I said</label><p class="empty" id="no-mine" hidden>No moments labeled Anthony in this recording.</p>':'')+
     '<div class="transcript-lines">'+(lines||'<p class="empty">There is no saved transcript for this recording yet.</p>')+'</div>'+
@@ -461,12 +482,25 @@ async function openTranscript(recording, offset=0, play=false) {
     dialog.close();
   };
   const audio=detail.querySelector('audio');
+  function sourceUnavailable(){
+    if(detail.querySelector('.source-unavailable'))return;
+    const message=document.createElement('p');
+    message.className='empty source-unavailable';
+    message.setAttribute('role','status');
+    message.textContent='Source audio unavailable';
+    audio.after(message);
+  }
+  if(citation&&audio)audio.addEventListener('error',sourceUnavailable,{once:true});
   const filter=detail.querySelector('#transcript-mine');
   if(filter) filter.onchange=()=>{
     for(const row of detail.querySelectorAll('.transcript-row[data-mine=false]')) row.hidden=filter.checked;
     byId('no-mine').hidden=!filter.checked||spans.some(span=>span.is_anthony);
   };
   function jump(seconds, play, tolerance=0) {
+    if(citation&&audio&&Number.isFinite(audio.duration)&&seconds>=audio.duration){
+      sourceUnavailable();
+      return;
+    }
     const i=spans.findLastIndex(s=>s.start_s<=seconds+tolerance);
     const row=detail.querySelector('#span-'+Math.max(0,i));
     detail.querySelector('.transcript-row.is-current')?.classList.remove('is-current');
@@ -486,7 +520,7 @@ async function openTranscript(recording, offset=0, play=false) {
         if(selected===device&&dialog.open&&detail.contains(feedback)){
           const offset=audio?.currentTime||0;
           dialog.close();
-          await openTranscript(recording,offset);
+          await openTranscript(recording,offset,false,citation,device);
         }
         showNotice(confirmed?'Your speaker confirmation was saved.':'Speaker confirmation removed.');
       }catch(error){
@@ -499,7 +533,27 @@ async function openTranscript(recording, offset=0, play=false) {
     if(target)jump(Number(target.dataset.time),true,target.classList.contains('bookmark') ? 0.5 : 0);
   };
   dialog.showModal();
-  if(offset||play)jump(offset,play);
+  if(offset||play){
+    if(audio&&!audio.readyState)audio.addEventListener('loadedmetadata',()=>jump(offset,play),{once:true});
+    else jump(offset,play);
+  }
+}
+
+async function openEvidenceLink(){
+  const hash=location.hash.slice(1);
+  if(!hash.startsWith('recordings?'))return;
+  const params=new URLSearchParams(hash.slice('recordings?'.length));
+  const {device,recording,citation,at}=Object.fromEntries(params);
+  if(!device||!recording||!citation||!Number.isFinite(Number(at))||Number(at)<0){
+    showNotice('Source audio unavailable',true);
+    return;
+  }
+  if(data.devices.some(entry=>entry.id===device)&&selected!==device){
+    selected=device;
+    await refresh();
+  }
+  try{await openTranscript(recording,Number(at),false,citation,device);}
+  catch{showNotice('Source audio unavailable',true);}
 }
 byId('transcript-search').onsubmit=async event=>{
   event.preventDefault();if(!selected)return;
@@ -762,7 +816,8 @@ function renderTimeline(day) {
     }
   });
 }
-refresh().catch(()=>{
+window.addEventListener('hashchange',()=>{if(data)openEvidenceLink();});
+refresh().then(openEvidenceLink).catch(()=>{
   content.setAttribute('aria-busy','false');
   content.innerHTML='<section class="panel"><h2>Dashboard unavailable</h2><p class="empty">The wearable data could not load. Check that the dashboard is running, then try Refresh.</p></section>';
 });

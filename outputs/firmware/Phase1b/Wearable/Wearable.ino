@@ -137,7 +137,28 @@ uint32_t dockActiveSince = 0;
 bool observedUndocked = false;
 uint32_t dockNumber = 0;
 int64_t dockStartedUs = 0;
-uint64_t dockStartedMs = 0;
+struct DockBoundary {
+  uint64_t startedMs;
+  char id[65];
+};
+DockBoundary dockBoundary{};
+
+bool persistDockBoundary(const DockBoundary &value) {
+  Preferences preferences;
+  return preferences.begin("wearable", false) &&
+         preferences.putBytes("dock-boundary", &value, sizeof value) == sizeof value;
+}
+
+void recordStableUndock() {
+  if (observedUndocked) return;
+  dockStartedUs = 0;
+  dockBoundary = {};
+  if (!usbBench && !persistDockBoundary(dockBoundary)) {
+    Serial.println("Could not clear dock boundary. Manual review may be needed.");
+    return;
+  }
+  observedUndocked = true;
+}
 uint32_t buttonChangedAt = 0;
 uint32_t buttonPressedAt = 0;
 uint32_t nextSynthetic = 0;
@@ -919,15 +940,22 @@ bool sendDeviceStatus() {
     report["battery_pct"] = lipoPercent(undockedMv);
   }
   report["docked"] = true;
-  if (dockStartedUs && syncedClock()) {
-    if (!dockStartedMs) {
+  if (!usbBench && syncedClock()) {
+    if (dockStartedUs && !dockBoundary.startedMs) {
       timeval now;
       gettimeofday(&now, nullptr);
       const int64_t elapsedMs = (esp_timer_get_time() - dockStartedUs) / 1000;
-      dockStartedMs = int64_t(now.tv_sec) * 1000 + now.tv_usec / 1000 - elapsedMs;
+      DockBoundary next{};
+      next.startedMs = int64_t(now.tv_sec) * 1000 + now.tv_usec / 1000 - elapsedMs;
+      snprintf(next.id, sizeof next.id, "%s-%lu", bootId.c_str(), (unsigned long)dockNumber);
+      if (persistDockBoundary(next)) dockBoundary = next;
     }
-    report["dock_id"] = bootId + "-" + String(dockNumber);
-    report["dock_started_ms"] = dockStartedMs;
+    if (dockBoundary.startedMs && dockBoundary.id[0]) {
+      report["dock_id"] = dockBoundary.id;
+      report["dock_started_ms"] = dockBoundary.startedMs;
+    } else {
+      report["dock_boundary_unknown"] = true;
+    }
   }
   report["under_charge"] = !usbBench;
   report["charge_state"] = usbBench ? "bench" : chargeState;
@@ -1093,7 +1121,8 @@ void feedLoopWatchdog() {
 
 void setup() {
   Serial.begin(115200);
-  bootResetName = resetReasonName(esp_reset_reason());
+  const esp_reset_reason_t resetReason = esp_reset_reason();
+  bootResetName = resetReasonName(resetReason);
   if (usbBench) {
     const uint32_t started = millis();
     while (!Serial && millis() - started < 2000) delay(20);
@@ -1124,6 +1153,21 @@ void setup() {
   if (esp_timer_create(&timerArgs, &ledTimer) == ESP_OK) esp_timer_start_periodic(ledTimer, 20000);
   ledMode.store(LedMode::error);
   pinMode(Config::dockPin, Config::dockActiveLow ? INPUT_PULLUP : INPUT_PULLDOWN);
+  physicalReleased = digitalRead(Config::dockPin) != (Config::dockActiveLow ? LOW : HIGH);
+  physicalReleaseUs = esp_timer_get_time();
+  // A power-loss boot cannot prove there was no undock while the processor was off.
+  if (!usbBench && (resetReason == ESP_RST_SW || resetReason == ESP_RST_PANIC ||
+                    resetReason == ESP_RST_INT_WDT || resetReason == ESP_RST_TASK_WDT ||
+                    resetReason == ESP_RST_WDT)) {
+    Preferences preferences;
+    if (preferences.begin("wearable", true) &&
+        preferences.getBytesLength("dock-boundary") == sizeof dockBoundary) {
+      preferences.getBytes("dock-boundary", &dockBoundary, sizeof dockBoundary);
+      dockBoundary.id[sizeof dockBoundary.id - 1] = '\0';
+    }
+  } else if (!usbBench) {
+    if (!persistDockBoundary(dockBoundary)) Serial.println("Could not invalidate the previous dock boundary.");
+  }
   if (!usbBench && Config::chgPin >= 0) pinMode(Config::chgPin, Config::chgActiveLow ? INPUT_PULLUP : INPUT_PULLDOWN);
   attachInterrupt(digitalPinToInterrupt(Config::dockPin), dockEdge, CHANGE);
   if (Config::bookmarkPin >= 0) pinMode(Config::bookmarkPin, INPUT_PULLUP);
@@ -1178,7 +1222,7 @@ void loop() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     docked = false;
-    observedUndocked = true;
+    recordStableUndock();
     radioSleepUntil = 0;
     setCpuFrequencyMhz(80);
     waitingToDock = false;
@@ -1200,8 +1244,8 @@ void loop() {
       stopCapture();
       setCpuFrequencyMhz(160);
       docked = true;
-      dockStartedUs = observedUndocked ? esp_timer_get_time() : 0;
-      dockStartedMs = 0;
+      dockStartedUs = observedUndocked && !usbBench ? esp_timer_get_time() : 0;
+      observedUndocked = false;
       if (dockStartedUs) ++dockNumber;
       chargeState = nullptr;
       chargeWindow = millis();
@@ -1216,7 +1260,7 @@ void loop() {
     }
   } else if (!signal) {
     waitingToDock = false;
-    observedUndocked = true;
+    if (usbBench || stableDockRelease()) recordStableUndock();
   }
   refreshLedMode();
   if (docked) {

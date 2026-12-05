@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -25,7 +26,8 @@ from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
 from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, stable_id
 from dashboard_review import alerts, retention
-from review_inbox import Decision, ManualRange, decide, list_inbox, purge_sources, queue_range
+from review_inbox import Decision, ManualRange, decide, digest, list_inbox, purge_sources, queue_range
+from hermes_handoff import LocalAdapter, set_paused as pause_handoff, sync as sync_handoff
 
 ASSETS = Path(__file__).resolve().parent / "dashboard-ui"
 MAX_SEGMENT_SECONDS = FULL_BYTES / (RATE * SAMPLE_BYTES)
@@ -494,10 +496,15 @@ def purge_recording(store, device, recording):
 
 
 def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", intake_ca=None,
-               remote_origin=None):
+               remote_origin=None, hermes_adapter=None):
     store = Store(data_dir)
     status = DashboardStatus(store,intake_url,intake_ca)
     day_index = DayIndex(store)
+
+    def maintain_handoff():
+        if remote_origin and (store.root / "after-dock.sqlite3").is_file():
+            with store.connect() as source:
+                sync_handoff(store.root, source, remote_origin, hermes_adapter)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -505,13 +512,24 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             while True:
                 await asyncio.to_thread(retention, store, lambda data, d, r: purge_recording(data, d, r))
                 await asyncio.sleep(60)
+        async def handoff():
+            while True:
+                try:
+                    await asyncio.to_thread(maintain_handoff)
+                except (OSError, sqlite3.Error, ValueError):
+                    logging.getLogger(__name__).warning("Local task handoff will retry")
+                await asyncio.sleep(15)
         task = asyncio.create_task(maintain())
+        handoff_task = asyncio.create_task(handoff())
         try:
             yield
         finally:
             task.cancel()
+            handoff_task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+            with suppress(asyncio.CancelledError):
+                await handoff_task
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     hosts = {host: f"http://{host}" for host in (f"127.0.0.1:{port}", f"localhost:{port}")}
@@ -593,7 +611,13 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
     @app.get("/api/inbox/{device}")
     def review_inbox(device: Identifier, window: Identifier | None = None):
         with store.connect() as connection:
-            return list_inbox(store.root, connection, device, window)
+            return {**list_inbox(store.root, connection, device, window),
+                    "handoff_configured": bool(hermes_adapter and remote_origin)}
+
+    @app.put("/api/hermes/task-handoff")
+    def control_task_handoff(update: Pause):
+        pause_handoff(store.root, update.paused)
+        return {"paused": update.paused}
 
     @app.post("/api/inbox/{device}/ranges", status_code=202)
     def manual_review(device: Identifier, update: ManualRange):
@@ -748,7 +772,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
         return {"state": update.state}
 
     @app.get("/api/recordings/{device}/{recording}/transcript")
-    def read_transcript(device: Identifier, recording: Identifier):
+    def read_transcript(device: Identifier, recording: Identifier, citation: Identifier | None = None):
         with store.connect() as db:
             row = active_recording(db,device,recording)
             if not row:
@@ -756,6 +780,9 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
                               (device,recording)).fetchone()
             pruned = db.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone()
+            if citation is not None and (pruned or row["done_revision"] != row["revision"] or
+                                         digest([row["revision"], row["result_path"]]) != citation):
+                raise Rejected(410, "SOURCE_AUDIO_UNAVAILABLE", "Source audio unavailable")
         annotation = json.loads(note["payload"]) if note else {"tag":"","speakers":{}}
         day_index.ensure()
         with day_index.connect() as db:
@@ -874,9 +901,11 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
 
     @app.get("/api/recordings/{device}/{recording}/audio")
     @app.head("/api/recordings/{device}/{recording}/audio")
-    def audio(device: Identifier, recording: Identifier):
+    def audio(device: Identifier, recording: Identifier, citation: Identifier | None = None):
         with store.connect() as connection:
             row = active_recording(connection, device, recording)
+            if citation is not None and (not row or digest([row["revision"], row["result_path"]]) != citation):
+                raise Rejected(410, "SOURCE_AUDIO_UNAVAILABLE", "Source audio unavailable")
             if connection.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone():
                 raise Rejected(410, "AUDIO_PRUNED", "Audio expired under the local retention policy")
         if row and row["done_revision"] == row["revision"] and row["result_path"]:
@@ -899,7 +928,13 @@ if __name__ == "__main__":
     parser.add_argument("--intake-url", default="http://127.0.0.1:8765/healthz")
     parser.add_argument("--intake-ca", type=Path)
     parser.add_argument("--remote-origin", help="Exact HTTPS origin of the private dashboard proxy")
+    parser.add_argument("--hermes-task-adapter", help="Loopback URL for an atomic Hermes task adapter")
+    parser.add_argument("--hermes-task-token-file", type=Path, help="Private adapter authentication token")
     args = parser.parse_args()
-    uvicorn.run(create_app(args.data_dir, args.port, args.intake_url, args.intake_ca, args.remote_origin), host="127.0.0.1", port=args.port,
+    if args.hermes_task_adapter and (not args.hermes_task_token_file or not args.remote_origin):
+        parser.error("Hermes handoff requires a token file and the private dashboard origin")
+    adapter = (LocalAdapter(args.hermes_task_adapter, args.hermes_task_token_file.read_text().strip())
+               if args.hermes_task_adapter else None)
+    uvicorn.run(create_app(args.data_dir, args.port, args.intake_url, args.intake_ca, args.remote_origin, adapter), host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
 

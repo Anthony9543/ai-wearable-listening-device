@@ -52,6 +52,9 @@
 :root{--speaker-violet:#754992;--speaker-teal:#21686d}
 :root[data-theme=dark]{--speaker-violet:#d4b3f5;--speaker-teal:#91d2d4}
 .transcript-row p{margin:0;max-width:66ch;line-height:1.55;overflow-wrap:anywhere}
+.transcript-row > div {min-width: 0}
+.speaker-feedback {margin-top: .35rem}
+@media(max-width:600px){.transcript-row > div {grid-column:2}}
 .transcript-row p small{display:block;color:var(--muted)}
 .transcript-row .marked{font-size:11px;margin-top:4px;font-weight:700}
 .transcript-row.is-current{background:var(--accent-soft);box-shadow:0 0 0 4px var(--accent-soft)}

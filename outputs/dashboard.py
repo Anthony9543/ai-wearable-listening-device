@@ -380,6 +380,10 @@ class ConfirmedPassage(BaseModel):
     text: str = Field(min_length=1, max_length=1000)
 
 
+class PassageFeedback(ConfirmedPassage):
+    confirmed: bool = True
+
+
 class ReviewUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     tag: str = Field(pattern=r"^(|Car|Class|Music)$")
@@ -761,6 +765,31 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 "gaps":artifact.get("gaps", []),
                 "recording":{"seconds":session[0] if session else 0,"bookmarks":bookmarks,
                              "playable":bool(row["result_path"] and row["done_revision"]==row["revision"] and not pruned)}}
+
+    @app.put("/api/recordings/{device}/{recording}/speaker-feedback")
+    def speaker_feedback(device: Identifier, recording: Identifier, update: PassageFeedback):
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = active_recording(db, device, recording)
+            if not row:
+                raise Rejected(404, "RECORDING_NOT_FOUND", "Recording not found")
+            requested = update.model_dump(exclude={"confirmed"})
+            matches = [span for span in transcript(store, row, {}) if passage_matches(span, requested)]
+            if row["revision"] != row["done_revision"] or len(matches) != 1:
+                raise Rejected(409, "PASSAGE_CHANGED", "Refresh the transcript before confirming the speaker")
+            note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
+                              (device, recording)).fetchone()
+            payload = json.loads(note["payload"]) if note else {"tag": "", "speakers": {}}
+            span = matches[0]
+            passages = [entry for entry in payload.get("anthony_passages", ()) if not passage_matches(span, entry)]
+            if update.confirmed:
+                if len(passages) >= 100:
+                    raise Rejected(422, "FEEDBACK_LIMIT", "This recording has 100 confirmed passages")
+                passages.append({field: span[field] for field in ("start_s", "end_s", "text")})
+            payload["anthony_passages"] = passages
+            db.execute("""INSERT INTO recording_annotations VALUES (?,?,?) ON CONFLICT(device_id,recording_id)
+                          DO UPDATE SET payload=excluded.payload""", (device, recording, json.dumps(payload)))
+        return {"saved": True}
 
     @app.put("/api/recordings/{device}/{recording}/annotation")
     def annotate(device: Identifier, recording: Identifier, update: ReviewUpdate):

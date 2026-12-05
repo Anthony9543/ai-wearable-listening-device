@@ -433,7 +433,11 @@ async function openTranscript(recording, offset=0, play=false) {
   const markButtons=marks.map((mark,index)=>'<button class="bookmark" data-time="'+mark+'" data-label="Bookmark '+(index+1)+'"><span aria-hidden="true">◆</span> '+stampTime(mark)+'</button>').join('');
   const lines=spans.map((span,index)=>{
     const attached=marks.filter(m=>m>=span.start_s-.5&&m<(spans[index+1]?.start_s??Infinity)-.5);
-    return '<div class="transcript-row" id="span-'+index+'" data-mine="'+Boolean(span.is_anthony)+'"><button data-time="'+Number(span.start_s)+'" aria-label="Play from '+stampTime(span.start_s)+'">'+stampTime(span.start_s)+'</button>'+speakerLabel(span)+'<p>'+escape(span.text)+(attached.length?'<small class="marked"><span aria-hidden="true">◆</span> Bookmark '+attached.map(stampTime).join(', ')+'</small>':'')+'</p></div>';
+    const confirmed=span.speaker_source==='owner_confirmed';
+    const feedback=span.text.trim()&&(rec?.playable||confirmed)?
+      '<button type="button" class="speaker-feedback" data-feedback="'+index+
+      '" aria-pressed="'+confirmed+'">'+(confirmed?'Undo confirmation':'This is me')+'</button>':'';
+    return '<div class="transcript-row" id="span-'+index+'" data-mine="'+Boolean(span.is_anthony)+'"><button data-time="'+Number(span.start_s)+'" aria-label="Play from '+stampTime(span.start_s)+'">'+stampTime(span.start_s)+'</button>'+speakerLabel(span)+'<div><p>'+escape(span.text)+(attached.length?'<small class="marked"><span aria-hidden="true">◆</span> Bookmark '+attached.map(stampTime).join(', ')+'</small>':'')+'</p>'+feedback+'</div></div>';
   }).join('');
   detail.innerHTML='<div class="transcript-top"><p class="context">TRANSCRIPT</p><h2 id="transcript-title">'+escape(recording)+'</h2><p class="hint">'+(rec?lengthLabel(rec.seconds)+' · ':'')+escape(annotation.tag||'No tag')+'</p></div>'+
     (gaps.length?'<div class="empty"><strong>Some audio segments are missing.</strong><ul>'+gaps.map(gap=>
@@ -465,7 +469,28 @@ async function openTranscript(recording, offset=0, play=false) {
     if(row){row.classList.add('is-current');if(seconds>0)row.scrollIntoView({block:'nearest'});}
     if(audio){audio.currentTime=seconds;if(play)audio.play().catch(()=>{});}
   }
-  detail.onclick=event=>{
+  detail.onclick=async event=>{
+    const feedback=event.target.closest('[data-feedback]');
+    if(feedback){
+      const span=spans[Number(feedback.dataset.feedback)];
+      const confirmed=span.speaker_source!=='owner_confirmed';
+      feedback.disabled=true;
+      try{
+        await api(keyPath(device,recording)+'/speaker-feedback','PUT',{
+          start_s:span.start_s,end_s:span.end_s,text:span.text,confirmed
+        });
+        if(selected===device&&dialog.open&&detail.contains(feedback)){
+          const offset=audio?.currentTime||0;
+          dialog.close();
+          await openTranscript(recording,offset);
+        }
+        showNotice(confirmed?'Your speaker confirmation was saved.':'Speaker confirmation removed.');
+      }catch(error){
+        feedback.disabled=false;
+        showNotice(error.message,true);
+      }
+      return;
+    }
     const target=event.target.closest('[data-time]');
     if(target)jump(Number(target.dataset.time),true,target.classList.contains('bookmark') ? 0.5 : 0);
   };

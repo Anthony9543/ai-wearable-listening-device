@@ -154,6 +154,8 @@ def process(store, job, segments, model, labeler=None, rules=None):
     engine = "stub" if model is None else "faster-whisper"
     artifact = folder / f"{prefix}.{engine}.json"
     stitch(store, segments, wav)
+    if labeler is not None and model is not None:
+        labeler.use_confirmed_feedback(store, device, recording)
     transcript = transcribe(model, wav, labeler)
     transcript["moments"] = select_moments(transcript["utterances"], rules if rules is not None else load_rules())
     # Local Qwen may later turn utterances into data-only proposals.

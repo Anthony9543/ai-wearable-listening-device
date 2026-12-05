@@ -243,6 +243,14 @@ Run `python outputs/transcription_wer.py --reference EXPECTED.txt --wav TEST.wav
 
 The worker and WER harness accept `--device cuda` for local faster-whisper. CUDA requires compatible cuBLAS and cuDNN libraries. Speaker labeling remains CPU-based. [Faster-whisper GPU prerequisites](https://github.com/SYSTRAN/faster-whisper#gpu)
 
+### Learn from speaker confirmations
+
+In a recording transcript, select **This is me** beside a passage you spoke. The dashboard corrects that passage immediately. Use **Undo confirmation** to remove a mistaken example. Changing a display label in the speaker-label form does not supply a training example.
+
+The worker refreshes an in-memory short-phrase profile from explicit confirmations for the same wearable before processing another recording. It needs five eligible passages from at least two other recordings, with at most three per recording. It accepts 1–2.5-second passages that still match the transcript, have usable audio, and agree sufficiently with the original enrollment. The profile can raise a near-match score by up to 0.10 for an Unknown passage without a competing speaker. The original enrollment and match threshold are retained. The worker excludes deleted and expired recordings and refreshes the profile after an undo. Existing transcripts need a rerun to receive updated automatic labels.
+
+Run `python -B outputs/speaker_feedback_smoke.py` for the synthetic confirmation, removal, and held-out adaptation test.
+
 # After-dock review
 
 Run `python outputs/after_dock.py --data-dir work/wearable-data --model qwen3.5-9b --since <Unix-seconds>` alongside the transcription worker. Set the cutoff to the time you want automatic review to begin. The review worker polls every 30 seconds and sends completed transcript text to the local LM Studio server on port 1234. It stores review results in `after-dock.sqlite3` within the data directory. The dashboard displays these in the selected day's summary, with links to each quoted passage.

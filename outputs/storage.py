@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS segments (
 CREATE TABLE IF NOT EXISTS device_status (
     device_id TEXT PRIMARY KEY, sent_ms INTEGER NOT NULL, seen_at REAL NOT NULL, payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dock_boundaries (
+    device_id TEXT NOT NULL, dock_id TEXT NOT NULL, started_ms INTEGER NOT NULL,
+    PRIMARY KEY(device_id,dock_id)
+);
+CREATE INDEX IF NOT EXISTS dock_boundary_order ON dock_boundaries(device_id,started_ms);
 CREATE TABLE IF NOT EXISTS device_settings (
     device_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(device_id, revision)
@@ -103,6 +108,24 @@ def durable_write(path, data):
 
 def stable_id(*parts):
     return sha256(json.dumps(parts, separators=(",", ":")).encode("ascii"))
+
+
+def confirmed_speaker_rows(db, device, excluded):
+    return db.execute("""SELECT r.recording_id,r.result_path,a.payload
+        FROM recording_annotations a JOIN recordings r USING(device_id,recording_id)
+        WHERE r.device_id=? AND r.recording_id<>? AND r.revision=r.done_revision
+          AND r.result_engine='faster-whisper' AND json_array_length(a.payload,'$.anthony_passages')>0
+          AND NOT EXISTS (SELECT 1 FROM deleted_recordings d WHERE d.device_id=r.device_id
+                          AND d.recording_id=r.recording_id)
+          AND NOT EXISTS (SELECT 1 FROM pruned_audio p WHERE p.device_id=r.device_id
+                          AND p.recording_id=r.recording_id)
+        ORDER BY r.changed_at DESC,r.recording_id LIMIT 24""", (device, excluded)).fetchall()
+
+
+def speaker_feedback_hash(rows):
+    return stable_id(*sorted((recording, artifact, sorted(
+        (p["start_s"], p["end_s"], p["text"]) for p in json.loads(payload)["anthony_passages"]
+    )) for recording, artifact, payload in rows))
 
 
 @contextmanager

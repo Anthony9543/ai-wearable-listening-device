@@ -154,7 +154,11 @@ def process(store, job, segments, model, labeler=None, rules=None):
     engine = "stub" if model is None else "faster-whisper"
     artifact = folder / f"{prefix}.{engine}.json"
     stitch(store, segments, wav)
+    if labeler is not None and model is not None and labeler.adapt_confirmed_speaker:
+        labeler.use_confirmed_feedback(store, device, recording)
     transcript = transcribe(model, wav, labeler)
+    if labeler is not None and labeler.feedback_hash is not None:
+        transcript["speaker_feedback_hash"] = labeler.feedback_hash
     transcript["moments"] = select_moments(transcript["utterances"], rules if rules is not None else load_rules())
     # Local Qwen may later turn utterances into data-only proposals.
     result = {
@@ -204,6 +208,7 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--moment-rules", type=Path, help="Local JSON keyword rules")
     parser.add_argument("--speaker-labels", action="store_true", help="Diarize and label against the local voiceprint")
+    parser.add_argument("--adapt-confirmed-speaker", action="store_true", help="Opt in to learning from confirmed passages")
     parser.add_argument("--speaker-model-dir", type=Path, help="Local directory with embedding.onnx and segmentation.onnx")
     parser.add_argument("--speaker-threshold", type=float, help="Minimum Anthony cosine score (default 0.55)")
     parser.add_argument("--speaker-cluster-threshold", type=float, default=0.5,
@@ -222,6 +227,8 @@ def main():
         parser.error(f"Invalid moment rules: {exc}")
     logging.basicConfig(level=logging.INFO)
     labeler = None
+    if args.adapt_confirmed_speaker and not args.speaker_labels:
+        parser.error("--adapt-confirmed-speaker requires --speaker-labels")
     if args.speaker_labels:
         if not args.model_dir:
             parser.error("--speaker-labels requires --model-dir")
@@ -231,6 +238,7 @@ def main():
         try:
             labeler = SpeakerLabeler(args.speaker_model_dir or MODEL_DIR, VOICEPRINT, threshold, args.cpu_threads,
                                     cluster_threshold=args.speaker_cluster_threshold)
+            labeler.adapt_confirmed_speaker = args.adapt_confirmed_speaker
         except ImportError:
             parser.error("Install the optional speaker requirements first")
         except (OSError, ValueError, RuntimeError) as exc:

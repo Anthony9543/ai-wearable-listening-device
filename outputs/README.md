@@ -243,3 +243,37 @@ Run `python outputs/transcription_wer.py --reference EXPECTED.txt --wav TEST.wav
 
 The worker and WER harness accept `--device cuda` for local faster-whisper. CUDA requires compatible cuBLAS and cuDNN libraries. Speaker labeling remains CPU-based. [Faster-whisper GPU prerequisites](https://github.com/SYSTRAN/faster-whisper#gpu)
 
+### Learn from speaker confirmations
+
+Automatic adaptation is off by default. Use `--adapt-confirmed-speaker` with `--speaker-labels` on an evaluation worker after held-out testing against Anthony and a consenting second speaker. Report Anthony misses and false Anthony labels separately. Passage confirmations and Undo still update display labels when adaptation is off. A transcript scored using a confirmation set displays a stale-label notice if that set changes.
+
+In a recording transcript, select **This is me** beside a passage you spoke. The dashboard corrects that passage immediately. Use **Undo confirmation** to remove a mistaken example. Changing a display label in the speaker-label form does not supply a training example.
+
+The worker refreshes an in-memory short-phrase profile from explicit confirmations for the same wearable before processing another recording. It needs five eligible passages from at least two other recordings, with at most three per recording. It accepts 1–2.5-second passages that still match the transcript, have usable audio, and agree sufficiently with the original enrollment. The profile can raise a near-match score by up to 0.10 for an Unknown passage without a competing speaker. The original enrollment and match threshold are retained. The worker excludes deleted and expired recordings and refreshes the profile after an undo. Existing transcripts need a rerun to receive updated automatic labels.
+
+Run `python -B outputs/speaker_feedback_smoke.py` for the synthetic confirmation, removal, and held-out adaptation test.
+
+# After-dock review
+
+Run `python outputs/after_dock.py --data-dir work/wearable-data --model qwen3.5-9b --since <Unix-seconds>` alongside the transcription worker. Set the cutoff to the time you want automatic review to begin. The review worker polls every 30 seconds and sends completed transcript text to the local LM Studio server on port 1234. It stores review results in `after-dock.sqlite3` within the data directory. The dashboard displays these in the selected day's summary, with links to each quoted passage.
+
+The review worker prepares notes, assignment plans, and draft texts or emails from individual recordings. Recordings above the automatic review size limit are flagged. The dashboard shows per-recording results in the daily summary and joined suggestions in **Review inbox**. The inbox supports keeping, editing and dismissing future-use drafts and plans in local SQLite.
+
+Automatic windows span adjacent signed dock boundaries from one device. Install the compatible PC intake before using firmware that sends the optional `dock_id` and `dock_started_ms` status fields. The firmware reports an entry observed after undocking and reuses its ID for periodic reports. A boot while already docked does not establish a boundary. The server ignores earlier timestamps for previously unseen dock IDs. Use a manual time range in the inbox when a boundary was missed or to include evidence dated by upload time. Automatic windows use synchronized capture times and can cross midnight.
+
+The intake stores one row per device and dock ID in `dock_boundaries`. The review worker stores review windows, inbox items, evidence and audit timestamps in `after-dock.sqlite3`. Manual ranges are rounded outward to whole minutes and capped at 200 per device. An inbox item is identified by its kind, counterparty and primary evidence anchors. A rebuild reuses an existing item when the anchor match is unambiguous, even when the title changes. The inbox marks evidence changes after a decision and suppresses stale evidence. Deleting a recording removes linked inbox items, including their edits, decisions and audit history.
+
+Per-recording review failures retry after one minute and five minutes and then show **Review unavailable** until the recording revision changes. Increasing `--since` limits new processing and preserves earlier stored reviews. The review database uses WAL and a 15-second busy timeout.
+
+The local model receives batches of up to eight candidates and 16,000 UTF-8 bytes of candidate JSON per call. Both review stages use the loopback LM Studio chat endpoint with reasoning and chat storage disabled. The model suggests related evidence within a batch. Semantic linking between batches is outside this version. Evidence links identify the recording, segment sequence and playback offsets. The worker records candidate input bytes and completion latency for each rebuild. Review inbox actions stay on the PC.
+
+### Private phone access and rollout
+
+Start the dashboard with `--remote-origin https://<pc-magicdns-name>:8444` using the exact HTTPS origin displayed by `tailscale serve status`. Start the tailnet-only route with `tailscale serve --bg --https=8444 http://127.0.0.1:8766`. Use **Serve** and leave Funnel disabled.
+
+Tailnet grants or ACLs determine who can open the dashboard, including recordings. Host and same-origin mutation checks protect against cross-site requests. They do not establish user identity. Keep the listener on loopback and restrict the tailnet route to trusted devices. Application-level identity allowlisting requires a separate proxy validation test.
+
+Before rollout, back up both SQLite databases with the SQLite backup API or with the services stopped. Record the Git SHA, board firmware, Python, faster-whisper and LM Studio model versions. Deploy intake, dashboard, worker and review services first. Verify intake health and acceptance of a signed status with a dock ID before the owner flashes matching firmware.
+
+Use `python outputs/after_dock_smoke.py` for the synthetic per-recording test. Use `python outputs/review_inbox_smoke.py` for the signed boundary, cross-recording and decision tests, and `python outputs/review_inbox_smoke.py --model qwen3.5-9b` for the local-model join and timing.
+

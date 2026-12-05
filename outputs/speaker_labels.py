@@ -1,11 +1,13 @@
 """Local ONNX diarization and optional comparison to one enrolled speaker."""
 from dataclasses import dataclass, replace
 import hashlib
+import json
 import logging
 from pathlib import Path
 import wave
 
 import numpy as np
+from storage import confirmed_speaker_rows, speaker_feedback_hash
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -18,6 +20,8 @@ DEFAULT_THRESHOLD = 0.55
 DEFAULT_CLUSTER_THRESHOLD = 0.5
 MIN_CONFIRMED_EXAMPLES = 5
 SHORT_MATCH_MAX_BOOST = 0.10
+MAX_FEEDBACK_PER_RECORDING = 3
+FEEDBACK_GUARD = 0.05
 
 
 def read_audio(path):
@@ -103,6 +107,10 @@ class SpeakerLabeler:
         self.threshold = threshold
         self.cluster_threshold = cluster_threshold
         self.short_reference = None
+        self.feedback_reference = None
+        self.feedback_hash = None
+        self.adapt_confirmed_speaker = False
+        self.feedback_cache = {}
         short_profile = short_profile_path(voiceprint)
         if short_profile.is_file():
             with np.load(short_profile, allow_pickle=False) as profile:
@@ -131,6 +139,74 @@ class SpeakerLabeler:
         if not config.validate():
             raise ValueError("Invalid local diarization configuration")
         self.diarizer = sherpa.OfflineSpeakerDiarization(config)
+
+    def use_confirmed_feedback(self, store, device, current_recording):
+        """Derive a short-phrase profile from recent explicit confirmations for this device."""
+        self.feedback_reference = None
+        with store.connect() as db:
+            rows = confirmed_speaker_rows(db, device, current_recording)
+        self.feedback_hash = speaker_feedback_hash(rows)
+        vectors = []
+        next_cache = {}
+        for recording, artifact, payload in rows:
+            passages = json.loads(payload)["anthony_passages"]
+            key = (device, recording, artifact, hashlib.sha256(payload.encode()).digest())
+            try:
+                samples = self.feedback_cache.get(key)
+                if samples is None:
+                    samples = self.feedback_embeddings(store.root, artifact, passages)
+            except (OSError, ValueError, KeyError, TypeError, wave.Error):
+                continue
+            next_cache[key] = samples
+            vectors.extend((recording, sample) for sample in samples)
+        self.feedback_cache = next_cache
+        if len(vectors) >= MIN_CONFIRMED_EXAMPLES:
+            center = unit(np.mean([vector for _, vector in vectors], axis=0))
+            inliers = [(recording, vector) for recording, vector in vectors if cosine(vector, center) >= 0.8]
+            if len(inliers) >= MIN_CONFIRMED_EXAMPLES and len({recording for recording, _ in inliers}) >= 2:
+                self.feedback_reference = unit(np.mean([vector for _, vector in inliers], axis=0))
+
+    def feedback_embeddings(self, root, artifact, passages):
+        folder = root / "processed"
+        path = (root / artifact).resolve()
+        if not path.is_relative_to(folder):
+            return []
+        result = json.loads(path.read_text(encoding="utf-8"))
+        wav = (path.parent / result["wav_file"]).resolve()
+        if wav.parent != path.parent or wav.suffix.lower() != ".wav":
+            return []
+        verified = []
+        stamps = {(span["start_s"], span["end_s"], span["text"]) for span in result["utterances"]}
+        with wave.open(str(wav), "rb") as stream:
+            if (stream.getframerate(), stream.getnchannels(), stream.getsampwidth()) != (RATE, 1, 2):
+                return []
+            for start, end, text in sorted({(p["start_s"], p["end_s"], p["text"]) for p in passages}):
+                matches = [(left, right) for left, right, words in stamps
+                           if words.strip().casefold() == text.strip().casefold()
+                           and abs(left - start) <= .5 and abs(right - end) <= .5]
+                if len(matches) != 1:
+                    continue
+                start, end = matches[0]
+                if not MIN_TURN <= end - start <= 2.5:
+                    continue
+                if len({turn["cluster"] for turn in result.get("speaker_turns", ())
+                        if turn["start_s"] < end and turn["end_s"] > start}) > 1:
+                    continue
+                if round(end * RATE) > stream.getnframes() or any(start < right and end > left
+                                                                 for left, right, _ in verified):
+                    continue
+                stream.setpos(round(start * RATE))
+                audio = np.frombuffer(stream.readframes(round(end * RATE) - round(start * RATE)),
+                                      dtype="<i2").astype(np.float32) / 32768
+                try:
+                    vector = self.embedder.embedding(audio)
+                except ValueError:
+                    continue
+                if cosine(vector, self.reference) >= self.threshold - FEEDBACK_GUARD:
+                    verified.append((start, end, vector))
+                if len(verified) >= MAX_FEEDBACK_PER_RECORDING:
+                    break
+        return [vector for _, _, vector in verified]
 
     def turns(self, audio):
         if len(audio) < RATE / 4:
@@ -196,7 +272,7 @@ class SpeakerLabeler:
         return max(primary, min(nearby, primary + SHORT_MATCH_MAX_BOOST))
 
     def refine_passages(self, audio, passages, turns):
-        if self.short_reference is None:
+        if self.short_reference is None and self.feedback_reference is None:
             return
         mixed_clusters = {turn.cluster for turn in turns if turn.speaker == "Anthony"}
         for passage, candidates in overlapping(passages, turns):
@@ -206,11 +282,25 @@ class SpeakerLabeler:
             clusters = {turn.cluster for turn in candidates}
             if len(clusters) > 1 or (passage["speaker"] != "Unknown" and not clusters & mixed_clusters):
                 continue
-            score = self.score_short(self.embedder.embedding(audio[round(start * RATE):round(end * RATE)]))
+            can_learn = (self.feedback_reference is not None and passage["speaker"] == "Unknown"
+                         and not any(turn.speaker.startswith("Other") for turn in candidates))
+            if self.short_reference is None and not can_learn:
+                continue
+            try:
+                embedding = self.embedder.embedding(audio[round(start * RATE):round(end * RATE)])
+            except ValueError:
+                continue
+            score = self.score_short(embedding)
+            source = "short_match"
+            if can_learn:
+                primary = cosine(embedding, self.reference)
+                learned = min(cosine(embedding, self.feedback_reference), primary + SHORT_MATCH_MAX_BOOST)
+                if learned > score:
+                    score, source = learned, "confirmed_feedback"
             if score >= self.threshold:
-                passage.update(speaker="Anthony", speaker_score=score, speaker_source="short_match")
+                passage.update(speaker="Anthony", speaker_score=score, speaker_source=source)
                 for word in passage["words"]:
-                    word.update(speaker="Anthony", speaker_score=score, speaker_source="short_match")
+                    word.update(speaker="Anthony", speaker_score=score, speaker_source=source)
 
 
 def overlapping(items, turns):

@@ -23,8 +23,9 @@ import uvicorn
 
 from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
-from storage import Store, file_lock, stable_id
+from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, stable_id
 from dashboard_review import alerts, retention
+from review_inbox import Decision, ManualRange, decide, list_inbox, purge_sources, queue_range
 
 ASSETS = Path(__file__).resolve().parent / "dashboard-ui"
 MAX_SEGMENT_SECONDS = FULL_BYTES / (RATE * SAMPLE_BYTES)
@@ -282,8 +283,22 @@ class DayIndex:
         totals["transcribed"] = sum(s=="faster-whisper" for s in jobs.values())
         totals["waiting"] = sum(s in ("queued","failed") for s in jobs.values())
         totals["stub"] = sum(s=="stub" for s in jobs.values())
+        reviews = []
+        current = {row["recording"]: (row["revision"], row["result_path"]) for row in rows
+                   if row["revision"] == row["done_revision"]}
+        review_db = self.store.root / "after-dock.sqlite3"
+        if review_db.is_file() and current:
+            try:
+                with closing(sqlite3.connect(review_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                    for recording, revision, artifact, payload in db.execute(
+                            "SELECT recording,revision,artifact,payload FROM reviews WHERE device=?", (device,)):
+                        if current.get(recording) == (revision, artifact):
+                            reviews.append({"recording": recording, **json.loads(payload)})
+            except (sqlite3.Error, ValueError):
+                pass
         return {"day":day.isoformat(),"start":lower,"end":upper,"blocks":blocks,"totals":totals,
-                "summary":{"people":sorted(people),"topics":[word for word,_ in topics.most_common(6)]}}
+                "summary":{"people":sorted(people),"topics":[word for word,_ in topics.most_common(6)],
+                           "reviews":reviews}}
 
 
 def recording_state(row):
@@ -336,7 +351,13 @@ class DashboardStatus:
             row = db.execute("SELECT seen_at,payload FROM device_status WHERE device_id=?", (device,)).fetchone()
             last_upload = db.execute("SELECT MAX(ingested_at) FROM segments WHERE device_id=?", (device,)).fetchone()[0]
             paused = bool(db.execute("SELECT paused FROM worker_control WHERE id=1").fetchone()[0])
-        return {"intake_up":self.available, "storage_bytes":self.used,
+        versions = []
+        for name in ("after-dock.sqlite3", "after-dock.sqlite3-wal"):
+            with suppress(OSError):
+                stat = (self.store.root / name).stat()
+                versions.append(f"{stat.st_mtime_ns}:{stat.st_size}")
+        review_version = "/".join(versions) or None
+        return {"intake_up":self.available, "storage_bytes":self.used, "review_version":review_version,
                 "device":json.loads(row["payload"]) if row else None, "seen_at":row["seen_at"] if row else last_upload,
                 "last_upload":last_upload, "worker":worker_state(self.store,paused)}
 
@@ -360,6 +381,10 @@ class ConfirmedPassage(BaseModel):
     start_s: float = Field(ge=0, allow_inf_nan=False)
     end_s: float = Field(gt=0, allow_inf_nan=False)
     text: str = Field(min_length=1, max_length=1000)
+
+
+class PassageFeedback(ConfirmedPassage):
+    confirmed: bool = True
 
 
 class ReviewUpdate(BaseModel):
@@ -448,6 +473,7 @@ def purge_recording(store, device, recording):
                 connection.execute("DELETE FROM recording_annotations WHERE device_id=? AND recording_id=?", key)
                 connection.execute("DELETE FROM moment_reviews WHERE device_id=? AND recording_id=?", key)
             try:
+                purge_sources(store.root, device, recording)
                 for receipt in receipts:
                     for suffix in (".pcm", ".json", ".pcm.tmp", ".json.tmp"):
                         (store.segments / (receipt["receipt_id"] + suffix)).unlink(missing_ok=True)
@@ -459,7 +485,7 @@ def purge_recording(store, device, recording):
                     for child in folder.iterdir():
                         child.unlink()
                     folder.rmdir()
-            except OSError as exc:
+            except (OSError, sqlite3.Error) as exc:
                 raise Rejected(503, "PURGE_PENDING", "Recording hidden. Retry file removal from Sync.") from exc
             with store.connect() as connection:
                 connection.execute("UPDATE deleted_recordings SET purged=1 WHERE device_id=? AND recording_id=?", key)
@@ -467,7 +493,8 @@ def purge_recording(store, device, recording):
         raise Rejected(409, "WORKER_BUSY", "Pause the worker and retry after it finishes its current job") from exc
 
 
-def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", intake_ca=None):
+def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", intake_ca=None,
+               remote_origin=None):
     store = Store(data_dir)
     status = DashboardStatus(store,intake_url,intake_ca)
     day_index = DayIndex(store)
@@ -487,7 +514,13 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 await task
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    hosts = {host: f"http://{host}" for host in (f"127.0.0.1:{port}", f"localhost:{port}")}
+    if remote_origin:
+        remote = urlsplit(remote_origin)
+        if (remote.scheme != "https" or not remote.hostname or remote.username is not None or
+                remote_origin != f"https://{remote.netloc}"):
+            raise ValueError("Remote dashboard origin must be an exact HTTPS origin")
+        hosts[remote.netloc] = remote_origin
     hermes_origins = {"http://localhost:9123", "http://127.0.0.1:9123"}
     pending_snapshot = None
 
@@ -511,7 +544,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             response.headers.update(headers)
             return response
         if request.method not in ("GET", "HEAD") and (
-            request.headers.get("origin") != f"http://{host}" or
+            request.headers.get("origin") != hosts[host] or
             request.headers.get("x-wearable-dashboard") != "1"
         ):
             return JSONResponse({"error": {"message": "Dashboard controls require a same-origin request"}}, 403)
@@ -556,6 +589,21 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
     @app.get("/api/day/{device}")
     def recording_day(device: Identifier, day: date):
         return day_index.day(device,day)
+
+    @app.get("/api/inbox/{device}")
+    def review_inbox(device: Identifier, window: Identifier | None = None):
+        with store.connect() as connection:
+            return list_inbox(store.root, connection, device, window)
+
+    @app.post("/api/inbox/{device}/ranges", status_code=202)
+    def manual_review(device: Identifier, update: ManualRange):
+        return {"window": queue_range(store.root, device, update)}
+
+    @app.put("/api/inbox/{device}/{window}/{item}")
+    def save_inbox_decision(device: Identifier, window: Identifier, item: Identifier, update: Decision):
+        with store.connect() as connection:
+            decide(store.root, connection, device, window, item, update)
+        return {"saved": True}
 
     @app.get("/api/overview")
     def overview(device: Identifier | None = None, page: int = 1):
@@ -716,10 +764,41 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 "SELECT marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq",(device,recording))
                 for mark in json.loads(part["marks"])]
         artifact = sidecar(store.root / row["result_path"]) if row["result_path"] else {}
+        stale_feedback = False
+        if artifact.get("speaker_feedback_hash"):
+            with store.connect() as db:
+                stale_feedback = artifact["speaker_feedback_hash"] != speaker_feedback_hash(
+                    confirmed_speaker_rows(db, device, recording))
         return {"annotation":annotation,"spans":transcript(store,row,annotation["speakers"],annotation.get("anthony_passages", ())),
+                "speaker_feedback_stale": stale_feedback,
                 "gaps":artifact.get("gaps", []),
                 "recording":{"seconds":session[0] if session else 0,"bookmarks":bookmarks,
                              "playable":bool(row["result_path"] and row["done_revision"]==row["revision"] and not pruned)}}
+
+    @app.put("/api/recordings/{device}/{recording}/speaker-feedback")
+    def speaker_feedback(device: Identifier, recording: Identifier, update: PassageFeedback):
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = active_recording(db, device, recording)
+            if not row:
+                raise Rejected(404, "RECORDING_NOT_FOUND", "Recording not found")
+            requested = update.model_dump(exclude={"confirmed"})
+            matches = [span for span in transcript(store, row, {}) if passage_matches(span, requested)]
+            if row["revision"] != row["done_revision"] or len(matches) != 1:
+                raise Rejected(409, "PASSAGE_CHANGED", "Refresh the transcript before confirming the speaker")
+            note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
+                              (device, recording)).fetchone()
+            payload = json.loads(note["payload"]) if note else {"tag": "", "speakers": {}}
+            span = matches[0]
+            passages = [entry for entry in payload.get("anthony_passages", ()) if not passage_matches(span, entry)]
+            if update.confirmed:
+                if len(passages) >= 100:
+                    raise Rejected(422, "FEEDBACK_LIMIT", "This recording has 100 confirmed passages")
+                passages.append({field: span[field] for field in ("start_s", "end_s", "text")})
+            payload["anthony_passages"] = passages
+            db.execute("""INSERT INTO recording_annotations VALUES (?,?,?) ON CONFLICT(device_id,recording_id)
+                          DO UPDATE SET payload=excluded.payload""", (device, recording, json.dumps(payload)))
+        return {"saved": True}
 
     @app.put("/api/recordings/{device}/{recording}/annotation")
     def annotate(device: Identifier, recording: Identifier, update: ReviewUpdate):
@@ -819,7 +898,8 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--intake-url", default="http://127.0.0.1:8765/healthz")
     parser.add_argument("--intake-ca", type=Path)
+    parser.add_argument("--remote-origin", help="Exact HTTPS origin of the private dashboard proxy")
     args = parser.parse_args()
-    uvicorn.run(create_app(args.data_dir, args.port, args.intake_url, args.intake_ca), host="127.0.0.1", port=args.port,
+    uvicorn.run(create_app(args.data_dir, args.port, args.intake_url, args.intake_ca, args.remote_origin), host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
 

@@ -11,6 +11,8 @@ import wave
 
 from protocol import RATE, SAMPLE_BYTES
 from storage import Store, durable_write, file_lock, publish, stable_id, sync_file
+from device_control import latest
+from speech_filter import analyze, assemble
 from moments import load_rules, select_moments
 
 LOG = logging.getLogger("wearable.worker")
@@ -115,17 +117,44 @@ def load_model(model_dir, cpu_threads, device="cpu"):
     )
 
 
-def transcribe(model, wav_path, labeler=None):
-    if model is None:
-        return {"engine": "stub", "language": None, "utterances": []}
-    spans, info = model.transcribe(str(wav_path), beam_size=1, vad_filter=True, word_timestamps=labeler is not None)
-    utterances = []
-    for span in spans:
-        utterance = {"start_s": span.start, "end_s": span.end, "text": span.text.strip()}
-        if labeler is not None:
-            utterance["words"] = [{"start_s": w.start, "end_s": w.end, "text": w.word} for w in span.words or []]
-        utterances.append(utterance)
-    transcript = {"engine": "faster-whisper", "language": info.language, "utterances": utterances}
+class AnalysisSuperseded(Exception):
+    pass
+
+
+def analyze_segment(store, device, receipt, model, vad):
+    with store.connect() as db:
+        cached = db.execute("SELECT * FROM segment_speech WHERE receipt_id=?", (receipt,)).fetchone()
+        if cached is not None:
+            return cached
+        meta = json.loads((store.segments / f"{receipt}.json").read_text(encoding="utf-8"))
+        settings = latest(db, device, meta.get("settings_revision") or 0)
+        epoch = db.execute("SELECT work_epoch FROM recordings WHERE device_id=? AND recording_id=?",
+                           (device, meta["recording_id"])).fetchone()[0]
+    pcm = (store.segments / f"{receipt}.pcm").read_bytes()
+    result = analyze(model, pcm, settings["voice_sensitivity"] if settings else 50, **vad)
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT work_epoch FROM recordings WHERE device_id=? AND recording_id=?",
+                             (device, meta["recording_id"])).fetchone()[0]
+        if epoch != current:
+            raise AnalysisSuperseded()
+        db.execute("INSERT OR REPLACE INTO segment_speech VALUES (?,?,?,?,?,?,?,?,?)", (receipt, *result))
+        return db.execute("SELECT * FROM segment_speech WHERE receipt_id=?", (receipt,)).fetchone()
+
+
+def next_analysis(store):
+    with store.connect() as db:
+        return db.execute('''SELECT s.device_id,s.receipt_id FROM segments s JOIN recordings r USING(device_id,recording_id)
+            WHERE (r.revision>r.done_revision OR r.result_engine='stub') AND r.retry_after<=?
+              AND (SELECT paused FROM worker_control WHERE id=1)=0
+              AND NOT EXISTS (SELECT 1 FROM segment_speech v WHERE v.receipt_id=s.receipt_id)
+              AND NOT EXISTS (SELECT 1 FROM deleted_recordings d WHERE d.device_id=s.device_id AND d.recording_id=s.recording_id)
+              AND NOT EXISTS (SELECT 1 FROM pruned_audio p WHERE p.device_id=s.device_id AND p.recording_id=s.recording_id)
+            ORDER BY s.ingested_at,s.segment_seq LIMIT 1''', (time.time(),)).fetchone()
+
+
+def label_transcript(transcript, wav_path, labeler):
+    utterances = transcript["utterances"]
     if labeler is not None:
         from dataclasses import asdict
         from speaker_labels import label_words, read_audio
@@ -145,7 +174,7 @@ def transcribe(model, wav_path, labeler=None):
     return transcript
 
 
-def process(store, job, segments, model, labeler=None, rules=None):
+def process(store, job, segments, model, labeler=None, rules=None, vad=None):
     device, recording, revision, epoch = tuple(job)
     folder = store.root / "processed" / stable_id(device, recording)
     folder.mkdir(parents=True, exist_ok=True)
@@ -156,7 +185,11 @@ def process(store, job, segments, model, labeler=None, rules=None):
     stitch(store, segments, wav)
     if labeler is not None and model is not None and labeler.adapt_confirmed_speaker:
         labeler.use_confirmed_feedback(store, device, recording)
-    transcript = transcribe(model, wav, labeler)
+    if model is None:
+        transcript = {"engine": "stub", "language": None, "utterances": []}
+    else:
+        analyses = [analyze_segment(store, device, row["receipt_id"], model, vad or {}) for row in segments]
+        transcript = label_transcript(assemble(segments, analyses), wav, labeler)
     if labeler is not None and labeler.feedback_hash is not None:
         transcript["speaker_feedback_hash"] = labeler.feedback_hash
     transcript["moments"] = select_moments(transcript["utterances"], rules if rules is not None else load_rules())
@@ -179,15 +212,30 @@ def process(store, job, segments, model, labeler=None, rules=None):
         )
 
 
-def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None):
+def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None, vad=None):
     with file_lock(store.root / "recording-edit.lock"):
+        segment = next_analysis(store) if model is not None else None
+        if segment is not None:
+            try:
+                analyze_segment(store, *tuple(segment), model, vad or {})
+            except AnalysisSuperseded:
+                return True
+            except Exception as exc:
+                LOG.error("Segment processing failed (%s); retry in 30 seconds", type(exc).__name__)
+                with store.connect() as db:
+                    db.execute('''UPDATE recordings SET retry_after=?,last_error=? WHERE (device_id,recording_id)=
+                        (SELECT device_id,recording_id FROM segments WHERE receipt_id=?)''',
+                               (time.time() + 30, type(exc).__name__, segment["receipt_id"]))
+                raise RuntimeError("Segment processing failed") from exc
         job = next_job(store, settle, model is not None, queue_grace)
         if job is None:
-            return False
+            return segment is not None
         row, segments = job
         try:
-            process(store, row, segments, model, labeler, rules)
+            process(store, row, segments, model, labeler, rules, vad)
             LOG.info("Processed revision %d (%d segments)", row["revision"], len(segments))
+        except AnalysisSuperseded:
+            return True
         except Exception as exc:
             name = type(exc).__name__
             LOG.error("Recording processing failed (%s); retry in 30 seconds", name)
@@ -217,10 +265,17 @@ def run_worker():
     parser.add_argument("--settle-seconds", type=float, default=10)
     parser.add_argument("--queue-grace-seconds", type=float, default=120,
                         help="Wait for late segments before processing a partial or still-queued recording")
+    parser.add_argument("--vad-min-span-ms", type=int, default=300)
+    parser.add_argument("--vad-min-total-ms", type=int, default=300)
+    parser.add_argument("--vad-padding-ms", type=int, default=250)
     parser.add_argument("--once", action="store_true", help="Drain currently ready jobs and exit")
     args = parser.parse_args()
     if args.cpu_threads < 1 or any(not 0 <= value < float("inf") for value in (args.settle_seconds, args.queue_grace_seconds)):
         parser.error("Use positive CPU threads and finite, nonnegative queue intervals")
+    if not (1 <= args.vad_min_span_ms <= 10000 and 1 <= args.vad_min_total_ms <= 60000 and
+            0 <= args.vad_padding_ms <= 2000):
+        parser.error("Invalid speech filter duration or padding")
+    vad = dict(minimum_ms=args.vad_min_span_ms, total_ms=args.vad_min_total_ms, pad_ms=args.vad_padding_ms)
     try:
         rules = load_rules(args.moment_rules)
     except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -248,7 +303,7 @@ def run_worker():
         model = load_model(args.model_dir, args.cpu_threads, args.device) if args.model_dir else None
         while True:
             try:
-                if work_once(store, args.settle_seconds, model, labeler, queue_grace=args.queue_grace_seconds, rules=rules):
+                if work_once(store, args.settle_seconds, model, labeler, queue_grace=args.queue_grace_seconds, rules=rules, vad=vad):
                     continue
             except RuntimeError:
                 if args.once:

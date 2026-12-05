@@ -494,6 +494,8 @@ def purge_recording(store, device, recording):
                 connection.execute("INSERT OR IGNORE INTO deleted_recordings(device_id,recording_id) VALUES (?,?)", key)
                 connection.execute("DELETE FROM recording_annotations WHERE device_id=? AND recording_id=?", key)
                 connection.execute("DELETE FROM moment_reviews WHERE device_id=? AND recording_id=?", key)
+                connection.execute("""DELETE FROM segment_speech WHERE receipt_id IN
+                    (SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?)""", key)
             try:
                 purge_sources(store.root, device, recording)
                 for receipt in receipts:
@@ -821,6 +823,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 "speaker_feedback_stale": stale_feedback,
                 "capture_warnings": warnings,
                 "gaps":artifact.get("gaps", []),
+                "speech_gaps":artifact.get("speech_gaps", []),
                 "recording":{"seconds":session[0] if session else 0,"bookmarks":bookmarks,
                              "playable":bool(row["result_path"] and row["done_revision"]==row["revision"] and not pruned)}}
 
@@ -905,6 +908,8 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 raise Rejected(404, "RECORDING_NOT_FOUND", "Recording not found")
             if connection.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone():
                 raise Rejected(410, "AUDIO_PRUNED", "Audio expired under the local retention policy")
+            connection.execute("""DELETE FROM segment_speech WHERE receipt_id IN
+                (SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?)""", (device, recording))
             connection.execute(
                 """UPDATE recordings SET work_epoch=work_epoch+1,done_revision=0,retry_after=0,last_error=NULL
                    WHERE device_id=? AND recording_id=?""", (device, recording)

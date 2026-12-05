@@ -136,7 +136,7 @@ function recordings() {
       +badge(label,rec.state==='faster-whisper'?'good':rec.state==='failed'?'error':rec.state==='queued'?'warn':'')+
       '<div class="marks" aria-label="Bookmarks">'+(marks||'<small>No bookmarks</small>')+'</div>'+
       (rec.playable?'<audio controls preload="none" src="'+escape(audio)+'" aria-label="Play '+escape(rec.recording_id)+'"></audio>':'<small>'+(rec.pruned?'Audio expired':'WAV pending')+'</small>')+
-      '<div class="row-actions"><button data-transcript="'+escape(rec.recording_id)+'">Review</button><button '+(rec.pruned?'disabled ':'')+'data-rerun="'+escape(rec.recording_id)+'">Re-run</button><button class="danger" data-delete="'+escape(rec.recording_id)+'">Delete</button></div></article>';
+      '<div class="row-actions"><button data-transcript="'+escape(rec.recording_id)+'">Review</button><button '+(rec.pruned?'disabled ':'')+'data-rerun="'+escape(rec.recording_id)+'">Re-run speech filter</button><button class="danger" data-delete="'+escape(rec.recording_id)+'">Delete</button></div></article>';
   }
   return '<section class="panel list">'+header('All recordings','layers')+(rows||'<p class="empty">No recordings on this page.</p>')+
     '<div class="pager"><button id="prev-recordings" '+(page<=1?'disabled':'')+'>Previous</button><span>Page '+count(page)+'</span>'+
@@ -452,7 +452,7 @@ const speakerLabel = span => '<strong class="'+speakerTone(span)+'"'+
 async function openTranscript(recording, offset=0, play=false, citation=null, device=selected) {
   const dialog=byId('transcript-dialog'), detail=byId('transcript-detail');
   const query=citation?'?citation='+encodeURIComponent(citation):'';
-  const {annotation,spans,gaps=[],capture_warnings=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript'+query);
+  const {annotation,spans,gaps=[],speech_gaps=[],capture_warnings=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript'+query);
   if(citation&&!rec?.playable)throw new Error('Source audio unavailable');
   const speakers=[...new Set(spans.map(s=>s.id))];
   const marks=rec?.bookmarks||[];
@@ -473,6 +473,9 @@ async function openTranscript(recording, offset=0, play=false, citation=null, de
       if(chunk.segment_seconds!=null&&chunk.segment_seconds!==60)facts.push(chunk.segment_seconds+' s configured length');
       return '<li>Chunk '+count(chunk.segment_seq+1)+' · '+escape(facts.join(' · '))+'</li>';
     }).join('')+'</ul></details>':'')+
+    (speech_gaps.length?'<details class="transcript-edit"><summary>No speech detected</summary><ul>'+speech_gaps.map(([start,end])=>
+      '<li><button data-time="'+Number(start)+'">'+escape(stampTime(start))+'</button> · '+escape(lengthLabel(end-start))+' no speech</li>'
+    ).join('')+'</ul></details>':'')+
     (gaps.length?'<div class="empty"><strong>Some audio segments are missing.</strong><ul>'+gaps.map(gap=>
       '<li>At '+escape(stampTime(gap.audio_offset_s))+': missing segment '+escape(gap.first_missing_seq)+
       (gap.first_missing_seq===gap.last_missing_seq?'':'–'+escape(gap.last_missing_seq))+'</li>').join('')+'</ul></div>':'')+

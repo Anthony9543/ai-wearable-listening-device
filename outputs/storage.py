@@ -38,6 +38,12 @@ CREATE TABLE IF NOT EXISTS segments (
     PRIMARY KEY (device_id, recording_id, segment_seq),
     FOREIGN KEY (device_id, recording_id) REFERENCES recordings(device_id, recording_id)
 );
+CREATE TABLE IF NOT EXISTS segment_speech (
+    receipt_id TEXT PRIMARY KEY REFERENCES segments(receipt_id),
+    speech_seconds REAL, speech_ratio REAL, speech_spans TEXT NOT NULL,
+    vad_engine TEXT NOT NULL, vad_version TEXT NOT NULL, vad_decision TEXT NOT NULL,
+    utterances TEXT NOT NULL, language TEXT
+);
 CREATE TABLE IF NOT EXISTS device_status (
     device_id TEXT PRIMARY KEY, sent_ms INTEGER NOT NULL, seen_at REAL NOT NULL, payload TEXT NOT NULL
 );

@@ -49,10 +49,13 @@ CREATE TABLE IF NOT EXISTS review_failures (
 CREATE TABLE IF NOT EXISTS hermes_handoff_control (
     id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO hermes_handoff_control VALUES (1,0);
+INSERT OR IGNORE INTO hermes_handoff_control VALUES (1,1);
 CREATE TABLE IF NOT EXISTS hermes_outbox (
     item_id TEXT PRIMARY KEY, proposal_key TEXT NOT NULL, version INTEGER NOT NULL,
     snapshot TEXT NOT NULL, state TEXT NOT NULL, task_id TEXT, evidence_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hermes_handoff_retry (
+    item_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL, retry_at REAL NOT NULL
 );
 """
 
@@ -455,6 +458,7 @@ def purge_sources(root, device, recording):
                            (device, recording)).fetchall()
         for window, item in items:
             db.execute("UPDATE hermes_outbox SET snapshot='{}' WHERE item_id=?", (item,))
+            db.execute("DELETE FROM hermes_handoff_retry WHERE item_id=?", (item,))
             db.execute("DELETE FROM inbox_items WHERE window_id=? AND id=?", (window, item))
             db.execute("DELETE FROM inbox_item_identity WHERE window_id=? AND item_id=?", (window, item))
             db.execute("DELETE FROM inbox_audit WHERE window_id=? AND item_id=?", (window, item))

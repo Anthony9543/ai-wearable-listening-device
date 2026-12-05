@@ -1,6 +1,7 @@
 """Versioned wearable device controls and strict status payloads."""
 import hmac
 import json
+import logging
 import re
 import time
 from typing import Annotated, Literal
@@ -98,7 +99,7 @@ def save_status(store, model):
             del fields["dock_id"], fields["dock_started_ms"]
         if model.dock_boundary_unknown is None:
             del fields["dock_boundary_unknown"]
-        elif not model.docked or "dock_id" in fields:
+        elif not model.bench and (not model.docked or "dock_id" in fields):
             raise Rejected(422, "INVALID_DOCK_BOUNDARY", "An unknown boundary requires a docked report without an ID")
         payload = json.dumps(fields, separators=(",", ":"), ensure_ascii=False)
         if previous and model.sent_at_ms <= previous["sent_ms"]:
@@ -107,10 +108,12 @@ def save_status(store, model):
             raise Rejected(409, "STALE_STATUS", "A newer status is already stored")
         if latest(connection, model.device_id, model.applied_revision) is None and model.last_error != "SETTINGS_REVISION_REGRESSED":
             raise Rejected(409, "UNKNOWN_SETTINGS_REVISION", "Settings revision is unavailable")
-        if model.dock_boundary_unknown:
+        if model.bench and (model.dock_boundary_unknown or "dock_id" in fields):
+            logging.getLogger(__name__).info("Bench dock status accepted without creating a review boundary")
+        if model.dock_boundary_unknown and not model.bench:
             connection.execute("INSERT OR IGNORE INTO dock_boundary_ambiguities VALUES (?,?,?)",
                                (model.device_id, model.boot_id, model.sent_at_ms))
-        if "dock_id" in fields:
+        if "dock_id" in fields and not model.bench:
             if (not model.docked or model.dock_id is None or model.dock_started_ms is None
                     or not 0 < model.dock_started_ms <= model.sent_at_ms):
                 raise Rejected(422, "INVALID_DOCK_BOUNDARY", "A dock boundary requires a dock ID and start time")

@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+import time
 from urllib.parse import urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, HTTPRedirectHandler
 
@@ -33,7 +34,7 @@ class LocalAdapter:
     def __call__(self, action, **fields):
         request = Request(self.url, encode({"action": action, **fields}).encode("utf-8"),
                           {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
-        with self.opener.open(request, timeout=3) as response:
+        with self.opener.open(request, timeout=2) as response:
             raw = response.read(16_385)
         if len(raw) > 16_384:
             raise ValueError("Oversized Hermes adapter response")
@@ -60,7 +61,10 @@ def make_snapshot(row, current, origin):
         return None
     fragment = urlencode({"device": support["device"], "recording": support["recording"],
                           "at": support["start_s"], "citation": support["citation"]})
-    return {"title": item["title"], "detail": row["edited_text"] or item["detail"],
+    detail = row["edited_text"] or item["detail"]
+    if len(detail) > 500:
+        detail = detail[:499] + "…"
+    return {"title": item["title"], "detail": detail,
             "source_url": origin + "/#recordings?" + fragment}
 
 
@@ -79,7 +83,10 @@ def discover(db, source, origin, item_id=None):
         snapshot = make_snapshot(row, current[device], origin)
         if snapshot is None:
             if row["handoff_state"] is not None:
-                db.execute("UPDATE hermes_outbox SET snapshot='{}' WHERE item_id=?", (row["id"],))
+                changed = db.execute("UPDATE hermes_outbox SET snapshot='{}' WHERE item_id=? AND snapshot!='{}'",
+                                     (row["id"],)).rowcount
+                if changed:
+                    db.execute("DELETE FROM hermes_handoff_retry WHERE item_id=?", (row["id"],))
             continue
         # A new citation alone must not replace an already displayed approval.
         previous = db.execute("SELECT snapshot FROM hermes_outbox WHERE item_id=?", (row["id"],)).fetchone()
@@ -91,6 +98,7 @@ def discover(db, source, origin, item_id=None):
             ON CONFLICT(item_id) DO UPDATE SET version=excluded.version,snapshot=excluded.snapshot,state='waiting',
                 evidence_hash=excluded.evidence_hash""",
                    (row["id"], digest(["wearable", row["id"]]), row["version"], encode(snapshot), row["evidence_hash"]))
+        db.execute("DELETE FROM hermes_handoff_retry WHERE item_id=?", (row["id"],))
 
 
 def advance(db, row, adapter):
@@ -130,23 +138,36 @@ def sync(root, source, origin, adapter):
         db.execute("BEGIN IMMEDIATE")
         discover(db, source, origin)
         paused = db.execute("SELECT paused FROM hermes_handoff_control WHERE id=1").fetchone()[0]
-        keys = db.execute("SELECT item_id FROM hermes_outbox WHERE state NOT IN ('saved','declined')").fetchall()
-    if paused or not keys or adapter is None:
+        keys = db.execute("""SELECT o.item_id FROM hermes_outbox o
+            LEFT JOIN hermes_handoff_retry r USING(item_id)
+            WHERE o.state NOT IN ('saved','declined') AND (o.snapshot='{}' OR NOT ?)
+            AND COALESCE(r.retry_at,0)<=? ORDER BY o.item_id""", (paused, time.time())).fetchall()
+    if not keys or adapter is None:
         return
     try:
         capabilities = adapter("capabilities")
         if not all(capabilities.get(name) is True for name in CAPABILITIES):
             LOG.warning("Hermes task handoff requires revision, replacement and atomic task capabilities")
             return
-        for key in keys:
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        LOG.info("Hermes capability check postponed (%s)", type(exc).__name__)
+        return
+    for (item_id,) in keys:
+        try:
             with inbox_db(root) as db:
                 db.execute("BEGIN IMMEDIATE")
-                if db.execute("SELECT paused FROM hermes_handoff_control WHERE id=1").fetchone()[0]:
-                    break
-                discover(db, source, origin, key[0])
+                paused = db.execute("SELECT paused FROM hermes_handoff_control WHERE id=1").fetchone()[0]
+                discover(db, source, origin, item_id)
                 row = db.execute("SELECT * FROM hermes_outbox WHERE item_id=? AND state NOT IN ('saved','declined')",
-                                 tuple(key)).fetchone()
-                if row is not None:
+                                 (item_id,)).fetchone()
+                if row is not None and (not paused or row["snapshot"] == "{}"):
                     advance(db, row, adapter)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        LOG.info("Hermes handoff postponed (%s)", type(exc).__name__)
+                    db.execute("DELETE FROM hermes_handoff_retry WHERE item_id=?", (item_id,))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            with inbox_db(root) as db:
+                db.execute("BEGIN IMMEDIATE")
+                previous = db.execute("SELECT attempts FROM hermes_handoff_retry WHERE item_id=?", (item_id,)).fetchone()
+                attempts = min(5, previous[0] + 1) if previous else 1
+                retry_at = time.time() + min(300, 30 * 2 ** (attempts - 1))
+                db.execute("INSERT OR REPLACE INTO hermes_handoff_retry VALUES (?,?,?)", (item_id, attempts, retry_at))
+            LOG.info("Hermes item postponed (%s)", type(exc).__name__)

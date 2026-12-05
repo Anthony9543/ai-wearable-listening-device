@@ -64,7 +64,7 @@ constexpr unsigned sampleRate = 16000;
 constexpr size_t sampleBytes = 2;
 constexpr size_t fullBytes = sampleRate * sampleBytes * 300;
 constexpr int batteryPin = 5;
-constexpr char firmwareVersion[] = "1.2.2";
+constexpr char firmwareVersion[] = "1.2.3";
 constexpr size_t blockBytes = 512;
 constexpr unsigned maxBookmarks = 128;
 constexpr uint32_t flushIntervalMs = 5000;
@@ -142,6 +142,9 @@ struct DockBoundary {
   char id[65];
 };
 DockBoundary dockBoundary{};
+bool dockClearFailed = false;
+uint32_t dockClearAttemptMs = 0;
+constexpr uint32_t dockClearRetryMs = 2000;
 
 bool persistDockBoundary(const DockBoundary &value) {
   Preferences preferences;
@@ -151,9 +154,12 @@ bool persistDockBoundary(const DockBoundary &value) {
 
 void recordStableUndock() {
   if (observedUndocked) return;
+  if (dockClearFailed && millis() - dockClearAttemptMs < dockClearRetryMs) return;
+  dockClearAttemptMs = millis();
   dockStartedUs = 0;
   dockBoundary = {};
-  if (!usbBench && !persistDockBoundary(dockBoundary)) {
+  dockClearFailed = !usbBench && !persistDockBoundary(dockBoundary);
+  if (dockClearFailed) {
     Serial.println("Could not clear dock boundary. Manual review may be needed.");
     return;
   }
@@ -1244,7 +1250,7 @@ void loop() {
       stopCapture();
       setCpuFrequencyMhz(160);
       docked = true;
-      dockStartedUs = observedUndocked && !usbBench ? esp_timer_get_time() : 0;
+      dockStartedUs = observedUndocked && !usbBench && !dockClearFailed ? esp_timer_get_time() : 0;
       observedUndocked = false;
       if (dockStartedUs) ++dockNumber;
       chargeState = nullptr;

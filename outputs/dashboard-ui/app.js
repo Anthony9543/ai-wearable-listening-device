@@ -216,7 +216,7 @@ async function renderInbox() {
       '<details class="inbox-range"><summary>Review a time range</summary><form id="inbox-range-form" class="review-row">'+
       '<label>Start <input name="start" type="datetime-local" required></label><label>End <input name="end" type="datetime-local" required></label>'+
       '<button type="submit">Queue review</button></form></details>'+
-      (getDevice()?.status?.dock_boundary_unknown?
+      (!getDevice()?.status?.bench&&getDevice()?.status?.dock_boundary_unknown?
         '<p class="hint">The board could not confirm this dock boundary. Review a time range if a session is missing.</p>':'')+
       (status?'<p class="hint">'+escape(status)+'</p>':'')+
       Object.entries(result.review_failures||{}).map(([recording,state])=>

@@ -907,6 +907,8 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             if citation is not None and (not row or digest([row["revision"], row["result_path"]]) != citation):
                 raise Rejected(410, "SOURCE_AUDIO_UNAVAILABLE", "Source audio unavailable")
             if connection.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone():
+                if citation is not None:
+                    raise Rejected(410, "SOURCE_AUDIO_UNAVAILABLE", "Source audio unavailable")
                 raise Rejected(410, "AUDIO_PRUNED", "Audio expired under the local retention policy")
         if row and row["done_revision"] == row["revision"] and row["result_path"]:
             directory = store.root / "processed" / stable_id(device, recording)

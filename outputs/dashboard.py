@@ -71,6 +71,25 @@ def sidecar(path):
         return {}
 
 
+def capture_warnings(store, db, device, recording):
+    warnings = []
+    for seq, receipt in db.execute(
+        "SELECT segment_seq,receipt_id FROM segments WHERE device_id=? AND recording_id=? ORDER BY segment_seq",
+        (device, recording),
+    ):
+        meta = sidecar(store.segments / f"{receipt}.json")
+        if not meta:
+            continue
+        length = meta.get("segment_seconds")
+        if length is None:
+            settings = latest(db, device, meta.get("settings_revision") or 0)
+            length = settings["segment_seconds"] if settings else None
+        dropped = meta.get("dropped_samples") or 0
+        if dropped > 0 or (length is not None and length != 60):
+            warnings.append({"segment_seq": seq, "segment_seconds": length, "dropped_samples": dropped})
+    return warnings
+
+
 def local_bounds(day):
     return (datetime.combine(day, datetime.min.time()).timestamp(),
             datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp())
@@ -365,6 +384,7 @@ class DashboardStatus:
 
 
 class SaveSettings(SettingsPatch):
+    segment_seconds: int = Field(ge=15, le=300)
     expected_revision: Offset
 
 
@@ -783,6 +803,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             if citation is not None and (pruned or row["done_revision"] != row["revision"] or
                                          digest([row["revision"], row["result_path"]]) != citation):
                 raise Rejected(410, "SOURCE_AUDIO_UNAVAILABLE", "Source audio unavailable")
+            warnings = capture_warnings(store, db, device, recording)
         annotation = json.loads(note["payload"]) if note else {"tag":"","speakers":{}}
         day_index.ensure()
         with day_index.connect() as db:
@@ -798,6 +819,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                     confirmed_speaker_rows(db, device, recording))
         return {"annotation":annotation,"spans":transcript(store,row,annotation["speakers"],annotation.get("anthony_passages", ())),
                 "speaker_feedback_stale": stale_feedback,
+                "capture_warnings": warnings,
                 "gaps":artifact.get("gaps", []),
                 "recording":{"seconds":session[0] if session else 0,"bookmarks":bookmarks,
                              "playable":bool(row["result_path"] and row["done_revision"]==row["revision"] and not pruned)}}

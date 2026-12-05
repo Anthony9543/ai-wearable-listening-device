@@ -60,13 +60,16 @@ def verify_and_store(store, keys, signed, raw, audio, state=None, declared_devic
     if state is not None:
         state.device_id = meta.device_id
 
-    expected_bytes = FULL_BYTES
+    expected_bytes = FULL_BYTES if meta.segment_seconds is None else RATE * SAMPLE_BYTES * meta.segment_seconds
     if meta.settings_revision is not None:
         with store.connect() as connection:
             settings = latest(connection, meta.device_id, meta.settings_revision)
         if settings is None:
             raise Rejected(409, "UNKNOWN_SETTINGS_REVISION", "Settings revision is unavailable")
-        expected_bytes = RATE * SAMPLE_BYTES * settings["segment_seconds"]
+        segment_seconds = settings["segment_seconds"]
+        if meta.segment_seconds is not None and meta.segment_seconds != segment_seconds:
+            raise Rejected(422, "SEGMENT_SETTINGS_MISMATCH", "Chunk length differs from the signed settings revision")
+        expected_bytes = RATE * SAMPLE_BYTES * segment_seconds
 
     if (meta.format.sample_rate, meta.format.bits, meta.format.channels) != (RATE, 16, 1):
         raise Rejected(422, "UNSUPPORTED_FORMAT", "Phase 1 requires 16 kHz signed little-endian 16-bit mono PCM")

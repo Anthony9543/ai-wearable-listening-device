@@ -19,9 +19,8 @@ inline constexpr bool chgActiveLow = true;
 inline constexpr char serverCertificate[] = "";
 inline constexpr char certificateSha256[] = "";  // 64 lowercase hex chars, DER
 inline constexpr char hmacKey[] = "";             // 64 hex chars, 32 decoded bytes
-inline constexpr bool enableMicrophone = false;
 
-// D0 / GPIO1, bq24074 PGOOD with a 3.3 V pull-up. LOW means valid input power.
+// D0 / GPIO1. LOW means valid input power on a qualified 3.3 V PGOOD signal.
 // D1 / GPIO2, active-low button. Set to -1 to disable.
 // D3 / GPIO4, active-high external LED through 1 kΩ.
 inline constexpr int dockPin = 1;

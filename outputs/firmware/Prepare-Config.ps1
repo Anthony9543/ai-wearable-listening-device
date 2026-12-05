@@ -10,6 +10,8 @@ param(
     [switch]$OpenNetwork,
     [switch]$SyntheticHttp,
     [switch]$BenchUsbPower,
+    [switch]$BenchUsbMicrophone,
+    [switch]$BatterySense,
     [ValidateSet(8,20,28,34,44,52,60,68,74,76,78)][int]$BenchWifiTxPowerQuarterDbm = 68,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')][string]$DeviceId = 'xiao-01',
     [switch]$EnableMicrophone
@@ -19,8 +21,17 @@ $ErrorActionPreference = 'Stop'
 if ($SyntheticHttp -and $EnableMicrophone) {
     throw 'Microphone capture requires pinned HTTPS and HMAC.'
 }
-if ($BenchUsbPower -and ($SyntheticHttp -or $EnableMicrophone -or $DockActiveHigh -or $DeviceId -cnotmatch '^xiao-[0-9a-f]{12}$')) {
-    throw 'USB bench requires TLS/HMAC, synthetic capture, active-low D0, and a MAC-derived device ID.'
+if ($BenchUsbMicrophone -and -not $BenchUsbPower) {
+    throw 'The timed microphone test requires -BenchUsbPower.'
+}
+if ($BenchUsbPower -and ($SyntheticHttp -or $DockActiveHigh -or $DeviceId -cnotmatch '^xiao-[0-9a-f]{12}$')) {
+    throw 'USB bench requires TLS/HMAC, active-low D0, and a MAC-derived device ID.'
+}
+if ($BenchUsbPower -and $EnableMicrophone -and -not $BenchUsbMicrophone) {
+    throw 'Use -BenchUsbMicrophone to select the timed microphone test.'
+}
+if ($BatterySense -and ($BenchUsbPower -or $SyntheticHttp)) {
+    throw 'Battery sensing is only available for production.'
 }
 $ip = $null
 if (-not [Net.IPAddress]::TryParse($ServerIp, [ref]$ip) -or
@@ -73,21 +84,25 @@ $hostLiteral = ConvertTo-CppString $ServerIp
 $certLiteral = '""'
 if ($certificate) { $certLiteral = 'R"PC_CERT(' + $certificate + ')PC_CERT"' }
 $tlsLiteral = (-not $SyntheticHttp.IsPresent).ToString().ToLowerInvariant()
-$micLiteral = $EnableMicrophone.IsPresent.ToString().ToLowerInvariant()
+$syntheticBench = $SyntheticHttp -or ($BenchUsbPower -and -not $BenchUsbMicrophone)
 $pinOnlyLiteral = $TlsPinOnly.IsPresent.ToString().ToLowerInvariant()
 $dockActiveLowLiteral = (-not $DockActiveHigh.IsPresent).ToString().ToLowerInvariant()
-$variant = if ($SyntheticHttp) { 'bench-http' } elseif ($EnableMicrophone) { 'microphone-tls' } else { 'bench-tls' }
-$variant = 'phase1b-' + $variant
-if ($BenchUsbPower) { $variant = "usb-bench-$DeviceId" }
+$variant = if ($SyntheticHttp) { 'phase1b-bench-http' } else { 'phase1b-microphone-tls' }
+if ($BenchUsbPower) {
+    $variant = if ($BenchUsbMicrophone) { "usb-mic-bench-$DeviceId" } else { "usb-bench-$DeviceId" }
+}
 $sketch = Join-Path $private "$variant/Wearable"
 New-Item -Path $sketch -ItemType Directory -Force | Out-Null
 $source = 'Phase1b/Wearable'
-foreach ($name in @('Wearable.ino', 'Upload.h', 'Upload.cpp', 'Config.example.h')) {
+foreach ($name in @('Wearable.ino', 'Upload.h', 'Upload.cpp', 'CapturePolicy.h', 'Config.example.h')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "$source/$name") -Destination $sketch
 }
 @"
 #pragma once
 #define BENCH_USB_POWER $(if ($BenchUsbPower) { 1 } else { 0 })
+#define BENCH_USB_MIC_TEST $(if ($BenchUsbMicrophone) { 1 } else { 0 })
+#define BENCH_SYNTHETIC_PCM $(if ($syntheticBench) { 1 } else { 0 })
+#define WEARABLE_BATTERY_SENSE $(if ($BatterySense) { 1 } else { 0 })
 #define BENCH_WIFI_TX_QUARTER_DBM $BenchWifiTxPowerQuarterDbm
 namespace Config {
 inline constexpr char deviceId[] = "$DeviceId";
@@ -102,7 +117,6 @@ inline constexpr bool chgActiveLow = true;
 inline constexpr char serverCertificate[] = $certLiteral;
 inline constexpr char certificateSha256[] = "$pinToken";
 inline constexpr char hmacKey[] = "$signingKey";
-inline constexpr bool enableMicrophone = $micLiteral;
 inline constexpr int dockPin = 1;
 inline constexpr bool dockActiveLow = $dockActiveLowLiteral;
 inline constexpr int bookmarkPin = 2;

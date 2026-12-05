@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "CapturePolicy.h"
 #include "Upload.h"
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
@@ -38,7 +39,14 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #define BENCH_USB_MIC_TEST 0
 #endif
 #ifndef BENCH_USB_MIC_SECONDS
-#define BENCH_USB_MIC_SECONDS 15
+#define BENCH_USB_MIC_SECONDS 30
+#endif
+#ifndef BENCH_SYNTHETIC_PCM
+#define BENCH_SYNTHETIC_PCM (BENCH_USB_POWER && !BENCH_USB_MIC_TEST)
+#endif
+// Enable after installing and calibrating the D4-to-BAT divider.
+#ifndef WEARABLE_BATTERY_SENSE
+#define WEARABLE_BATTERY_SENSE 0
 #endif
 #ifndef DOCK_RELEASE_DEBOUNCE_MS
 #define DOCK_RELEASE_DEBOUNCE_MS 75
@@ -47,10 +55,15 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 namespace {
 constexpr bool usbBench = BENCH_USB_POWER != 0;
 constexpr bool usbMicTest = BENCH_USB_MIC_TEST != 0;
+constexpr bool syntheticBench = BENCH_SYNTHETIC_PCM != 0;
+constexpr bool production = !usbBench && !syntheticBench;
+constexpr bool batterySense = production && WEARABLE_BATTERY_SENSE != 0;
+constexpr uint32_t batteryCheckMs = 5000;
+CapturePolicy::BatteryGuard batteryGuard;
 constexpr uint32_t usbMicSeconds = BENCH_USB_MIC_SECONDS;
 static_assert(!usbMicTest || (usbMicSeconds > 0 && usbMicSeconds <= 120), "Invalid USB microphone take length");
 static_assert(!usbMicTest || usbBench, "USB microphone test requires USB bench power");
-static_assert(!usbBench || (Config::enableMicrophone == usbMicTest && Config::useTls && Config::hmacKey[0]),
+static_assert(!usbBench || (syntheticBench != usbMicTest && Config::useTls && Config::hmacKey[0]),
               "USB bench requires matching capture mode, TLS, and HMAC");
 char deviceId[18];
 bool serialDock = false;
@@ -64,14 +77,12 @@ constexpr unsigned sampleRate = 16000;
 constexpr size_t sampleBytes = 2;
 constexpr size_t fullBytes = sampleRate * sampleBytes * 300;
 constexpr int batteryPin = 5;
-constexpr char firmwareVersion[] = "1.2.3";
+constexpr char firmwareVersion[] = "1.3.0";
 constexpr size_t blockBytes = 512;
 constexpr unsigned maxBookmarks = 128;
 constexpr uint32_t flushIntervalMs = 5000;
-constexpr uint32_t minDockMs = 300;
 constexpr uint32_t releaseDebounceUs = DOCK_RELEASE_DEBOUNCE_MS * 1000;
 static_assert(DOCK_RELEASE_DEBOUNCE_MS >= 50 && DOCK_RELEASE_DEBOUNCE_MS <= 100, "Dock debounce must be 50–100 ms");
-constexpr uint64_t sdReserveBytes = 256 * 1024;
 constexpr uint32_t wifiRetryMs = 15000;
 static_assert(Config::statusLedPin == 4, "Use the external D3/GPIO4 LED. GPIO21 is SD chip select.");
 
@@ -101,6 +112,8 @@ bool mounted = false;
 bool ready = false;
 bool captureFault = false;
 bool storageFull = false;
+bool storageStoppedThisWear = false;
+bool recordedThisWear = false;
 bool uploadFault = false;
 bool micRunning = false;
 bool capturing = false;
@@ -182,7 +195,7 @@ psa_hash_operation_t activeHash = PSA_HASH_OPERATION_INIT;
 struct DeviceSettings {
   uint64_t revision = 0;
   bool enabled = true;
-  unsigned segmentSeconds = 300;
+  unsigned segmentSeconds = production ? CapturePolicy::productionChunkSeconds : 300;
   unsigned tx = Config::wifiTxPowerQuarterDbm;
   unsigned led = 100;
   unsigned voice = 50;
@@ -300,19 +313,17 @@ void updateLed(void *) {
 }
 
 void refreshLedMode() {
-  if (captureFault || storageFull || uploadFault) ledMode.store(LedMode::error);
+  if (captureFault || storageFull || batteryGuard.low() || uploadFault) ledMode.store(LedMode::error);
   else if (docked) ledMode.store(LedMode::docked);
   else ledMode.store(capturing ? LedMode::recording : LedMode::idle);
 }
 
-bool hasCaptureSpace() {
-  const uint64_t total = SD.totalBytes();
-  const uint64_t used = SD.usedBytes();
-  return total >= used && total - used >= sdReserveBytes;
+size_t chunkBytes() {
+  return deviceSettings.segmentSeconds * sampleRate * sampleBytes;
 }
 
-void checkCaptureSpace() {
-  const bool low = !hasCaptureSpace();
+void checkCaptureSpace(size_t nextBytes) {
+  const bool low = !CapturePolicy::hasSpace(SD.totalBytes(), SD.usedBytes(), nextBytes);
   if (low && !storageFull) Serial.println("SD space low. Recording paused; queued files retained.");
   storageFull = low;
 }
@@ -434,7 +445,7 @@ bool finalizeSegment(const String &base, size_t bytes, const String &digest, int
   if (!readJson(base + ".open", raw, meta) || digest.length() != 64) return false;
   meta["sha256"] = digest;
   const size_t target = meta["_target_bytes"] | fullBytes;
-  if (target > fullBytes || bytes > target) return false;
+  if (target > fullBytes || !CapturePolicy::validChunk(bytes, target) || !bytes) return false;
   meta.remove("_target_bytes");
   if (lost >= 0) meta["dropped_samples"] = lost;
   meta["complete"] = bytes == target;
@@ -464,15 +475,27 @@ String digestHex(const uint8_t (&digest)[32]) {
   return String(hex);
 }
 
+bool discardEmptySegment(const String &base) {
+  const bool removed = discard(base + ".pcm") && discard(base + ".open") && discard(base + ".marks");
+  if (removed) Serial.println("Discarded an empty unfinished chunk.");
+  return removed;
+}
+
 bool recoverSegment(const String &base) {
   if (exists(base + ".acked")) return clearAcknowledged(base);
   if (exists(base + ".json")) return discard(base + ".open") && discard(base + ".marks");
   String path = base + ".pcm";
   FILE *file = fopen(path.c_str(), "r+b");
-  if (!file) return errno == ENOENT && discard(base + ".open") && discard(base + ".marks");
+  if (!file) return errno == ENOENT && discardEmptySegment(base);
+  String raw;
+  JsonDocument meta;
+  const bool journalRead = readJson(base + ".open", raw, meta);
+  const size_t target = meta["_target_bytes"] | fullBytes;
   struct stat info;
-  bool good = fstat(fileno(file), &info) == 0 && info.st_size >= 0 && info.st_size <= fullBytes;
-  const size_t bytes = good ? info.st_size & ~static_cast<size_t>(1) : 0;
+  const bool statRead = fstat(fileno(file), &info) == 0;
+  const auto plan = CapturePolicy::recoverBytes(statRead ? info.st_size : -1, target, fullBytes);
+  bool good = journalRead && plan.valid;
+  const size_t bytes = plan.bytes;
   if (good && bytes != static_cast<size_t>(info.st_size)) {
     good = ftruncate(fileno(file), bytes) == 0 && syncFile(file);
   }
@@ -493,8 +516,11 @@ bool recoverSegment(const String &base) {
   psa_hash_abort(&hash);
   const bool closed = fclose(file) == 0;
   if (!good || !closed) return false;
-  if (!bytes) return discard(path) && discard(base + ".open") && discard(base + ".marks");
-  return finalizeSegment(base, bytes, digestHex(digest));
+  if (!bytes) return discardEmptySegment(base);
+  if (!finalizeSegment(base, bytes, digestHex(digest))) return false;
+  Serial.printf("Recovered %s chunk (%lu bytes).\n", bytes == target ? "complete" : "partial",
+                (unsigned long)bytes);
+  return true;
 }
 
 const char *resetReasonName(esp_reset_reason_t reason) {
@@ -562,7 +588,8 @@ bool openSegment() {
   }
   meta["monotonic_sample_offset"] = bootSamples;
   if (haveUndockedSample && undockedMv >= 2500 && undockedMv <= 4500) meta["battery_mv"] = undockedMv;
-  activeLimit = deviceSettings.segmentSeconds * sampleRate * sampleBytes;
+  activeLimit = chunkBytes();
+  if (production) meta["segment_seconds"] = deviceSettings.segmentSeconds;
   if (deviceSettings.revision) meta["settings_revision"] = deviceSettings.revision;
   meta["_target_bytes"] = activeLimit;
   if (!commitJson(activeBase + ".open", meta)) return false;
@@ -627,16 +654,18 @@ void stopAfterWriteError() {
   Serial.println("Capture error. Keep the card inserted and restart for recovery.");
 }
 
-void startCapture() {
-  if (captureFault || !deviceSettings.enabled) return;
-  checkCaptureSpace();
-  if (storageFull) return;
+void beginRecordingGroup() {
   char counter[21];
   snprintf(counter, sizeof counter, "%020llu", static_cast<unsigned long long>(++nextRecording));
-  recordingId = String(Config::enableMicrophone ? "mic-" : "sim-") + bootId + "-" + counter;
+  recordingId = String(syntheticBench ? "sim-" : "mic-") + bootId + "-" + counter;
   sequence = 0;
+}
+
+void startCapture() {
+  if (captureFault || batteryGuard.low() || !deviceSettings.enabled) return;
+  beginRecordingGroup();
   nextSynthetic = millis();
-  if (Config::enableMicrophone) {
+  if constexpr (!syntheticBench) {
     droppedSamples = 0;
     dropBaseline = 0;
     micRunning = startMicrophone();
@@ -695,14 +724,22 @@ void handleButton() {
 }
 
 void captureBlock() {
-  if (!activePcm && !openSegment()) {
-    stopAfterWriteError();
-    return;
+  if (!activePcm) {
+    checkCaptureSpace(chunkBytes());
+    if (storageFull) {
+      storageStoppedThisWear = true;
+      stopCapture();
+      return;
+    }
+    if (!openSegment()) {
+      stopAfterWriteError();
+      return;
+    }
   }
   static uint8_t data[8192];
-  const size_t capacity = min(micRunning ? sizeof data : blockBytes, activeLimit - activeBytes);
+  const size_t capacity = min(syntheticBench ? blockBytes : sizeof data, activeLimit - activeBytes);
   size_t count;
-  if (micRunning) {
+  if constexpr (!syntheticBench) {
     count = 0;
     i2s_channel_read(microphone, data, capacity, &count, 300);
     if (count > capacity || count % sampleBytes) {
@@ -737,14 +774,16 @@ void captureBlock() {
   }
   activeBytes += count;
   bootSamples += count / sampleBytes;
+  recordedThisWear = true;
   if (millis() - lastFlush >= flushIntervalMs) {
     if (!syncFile(activePcm)) {
       stopAfterWriteError();
       return;
     }
     lastFlush = millis();
-    checkCaptureSpace();
+    checkCaptureSpace(0);
     if (storageFull) {
+      storageStoppedThisWear = true;
       stopCapture();
       return;
     }
@@ -755,6 +794,7 @@ void captureBlock() {
       return;
     }
     ++sequence;
+    if (production && CapturePolicy::groupFull(sequence, deviceSettings.segmentSeconds)) beginRecordingGroup();
   }
 }
 
@@ -858,13 +898,7 @@ bool recordTerminalRejection(const String &base, const char *code) {
   return true;
 }
 
-bool sendNext() {
-  String base;
-  if (!nextUploadPath(base)) {
-    Serial.println("Could not read the SD upload queue.");
-    return false;
-  }
-  if (!base.length()) return true;
+bool sendNext(const String &base) {
   lastTried = base;
   // Recording provenance lives in the persisted filename and sidecar ID.
   // A later synthetic configuration must never send previous microphone data in plaintext.
@@ -892,7 +926,7 @@ bool sendNext() {
   if (!dockPresent()) return false;
   if (rename((base + ".json").c_str(), (base + ".acked").c_str()) != 0) return false;
   const bool cleared = clearAcknowledged(base);
-  if (storageFull) checkCaptureSpace();
+  if (storageFull) checkCaptureSpace(chunkBytes());
   return cleared;
 }
 
@@ -901,6 +935,21 @@ int sampleAdc() {
   int total = 0;
   for (unsigned i = 0; i < 8; ++i) total += analogReadMilliVolts(batteryPin);
   return (total + 4) / 8;
+}
+
+void tickUndockedBattery() {
+  const uint32_t now = millis();
+  if (haveUndockedSample && now - undockedAt < batteryCheckMs) return;
+  undockedMv = sampleAdc() * 2;
+  undockedAt = now;
+  undockedUtc = syncedClock() ? static_cast<uint64_t>(time(nullptr)) * 1000 : 0;
+  haveUndockedSample = true;
+  const bool wasLow = batteryGuard.low();
+  batteryGuard.sample(undockedMv);
+  if (!wasLow && batteryGuard.low()) {
+    stopCapture();
+    Serial.println("Low battery. Recording paused until recharged and undocked.");
+  }
 }
 
 void tickCharge() {
@@ -919,7 +968,7 @@ void tickCharge() {
 }
 
 bool sendDeviceStatus() {
-  if (!usbBench && !batterySampled) {
+  if (batterySense && !batterySampled) {
     batteryAdcMv = sampleAdc();
     batteryMv = batteryAdcMv * 2;
     batterySampled = true;
@@ -928,11 +977,10 @@ bool sendDeviceStatus() {
   report["device_id"] = usbBench ? deviceId : Config::deviceId;
   report["boot_id"] = bootId;
   report["firmware_version"] = firmwareVersion;
-  report["battery_adc_mv"] = batteryAdcMv;
-  if (usbBench) {
-    report["bench"] = true;
-    report["battery_adc_mv"] = nullptr;
-  }
+  report["battery_adc_mv"] = nullptr;
+  if (batterySense && CapturePolicy::BatteryGuard::validReading(batteryMv))
+    report["battery_adc_mv"] = batteryAdcMv;
+  if (usbBench) report["bench"] = true;
   report["battery_mv"] = nullptr;
   report["battery_pct"] = nullptr;
   if (batteryMv >= 2500 && batteryMv <= 4500) {
@@ -973,7 +1021,10 @@ bool sendDeviceStatus() {
   String candidate;
   unsigned queued = 0;
   report["queue_count"] = nullptr;
-  if (mounted && nextUploadPath(candidate, &queued)) report["queue_count"] = queued;
+  if (mounted && nextUploadPath(candidate, &queued)) {
+    report["queue_count"] = queued;
+    report["uploading"] = queued > 0;
+  }
   report["rejected_count"] = mounted ? rejectedCount() : 0;
   report["reset_reason"] = bootResetName;
   report["reset_count"] = resetCount;
@@ -984,6 +1035,10 @@ bool sendDeviceStatus() {
   }
   report["recording_enabled"] = deviceSettings.enabled && !recordingPaused;
   report["recording_active"] = capturing;
+  report["recorded_while_undocked"] = recordedThisWear;
+  report["storage_full"] = storageFull || storageStoppedThisWear;
+  if (batterySense && (batteryGuard.low() || CapturePolicy::BatteryGuard::validReading(undockedMv)))
+    report["low_battery"] = batteryGuard.low();
   report["rssi_dbm"] = nullptr;
   const int rssi = WiFi.RSSI();
   if (rssi >= -127 && rssi < 0) report["rssi_dbm"] = rssi;
@@ -999,6 +1054,7 @@ bool sendDeviceStatus() {
   if (!mounted) report["last_error"] = "SD_UNAVAILABLE";
   else if (captureFault) report["last_error"] = "SD_CAPTURE_FAILED";
   else if (storageFull) report["last_error"] = "SD_SPACE_LOW";
+  else if (batteryGuard.low()) report["last_error"] = "LOW_BATTERY";
   lastStatus = millis();
   const bool ok = deviceControl("/v1/device/status", report, response);
   Serial.printf("Status stack watermark=%lu min_heap=%lu\n",
@@ -1099,8 +1155,9 @@ void dockTick() {
       String queued;
       if (!mounted || !nextUploadPath(queued)) {
         uploadFault = true;
+        if (mounted) Serial.println("Could not read the SD upload queue.");
       } else if (queued.length()) {
-        uploadFault = !sendNext();
+        uploadFault = !sendNext(queued);
       } else if (Config::useTls && !settingsFetched) {
         settingsFetched = fetchDeviceSettings();
         uploadFault = !settingsFetched;
@@ -1158,7 +1215,7 @@ void setup() {
   const esp_timer_create_args_t timerArgs{.callback = updateLed, .name = "status-led"};
   if (esp_timer_create(&timerArgs, &ledTimer) == ESP_OK) esp_timer_start_periodic(ledTimer, 20000);
   ledMode.store(LedMode::error);
-  pinMode(Config::dockPin, Config::dockActiveLow ? INPUT_PULLUP : INPUT_PULLDOWN);
+  pinMode(Config::dockPin, Config::dockActiveLow ? INPUT_PULLUP : INPUT);
   physicalReleased = digitalRead(Config::dockPin) != (Config::dockActiveLow ? LOW : HIGH);
   physicalReleaseUs = esp_timer_get_time();
   // A power-loss boot cannot prove there was no undock while the processor was off.
@@ -1180,7 +1237,8 @@ void setup() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF);
   setCpuFrequencyMhz(80);
-  if (!isHexId(Config::deviceId) || !validSecurityConfig()) {
+  if (!isHexId(Config::deviceId) || !validSecurityConfig() ||
+      (!syntheticBench && (!Config::useTls || !Config::hmacKey[0]))) {
     Serial.println("Invalid device ID or security configuration. Capture and upload disabled.");
     return;
   }
@@ -1213,7 +1271,14 @@ void setup() {
   }
   ready = true;
   refreshLedMode();
-  Serial.println(Config::enableMicrophone ? "Ready. Microphone mode." : "Ready. Synthetic PCM mode.");
+  Serial.println(syntheticBench ? "Ready. Synthetic PCM mode." :
+                 usbMicTest ? "Ready. Microphone bench mode." : "Ready. Continuous microphone mode.");
+  const uint64_t sdTotal = mounted ? SD.totalBytes() : 0;
+  const uint64_t sdUsed = mounted ? SD.usedBytes() : 0;
+  Serial.printf("Firmware %s. Free heap=%lu PSRAM free/total=%lu/%lu SD free/total=%llu/%llu bytes\n",
+                firmwareVersion, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getFreePsram(),
+                (unsigned long)ESP.getPsramSize(), (unsigned long long)(sdTotal >= sdUsed ? sdTotal - sdUsed : 0),
+                (unsigned long long)sdTotal);
 }
 
 void loop() {
@@ -1236,7 +1301,8 @@ void loop() {
     wifiJoinAttempted = false;
     wifiWasConnected = false;
     uploadFault = false;
-    if (storageFull) checkCaptureSpace();
+    recordedThisWear = storageStoppedThisWear = false;
+    if (storageFull) checkCaptureSpace(chunkBytes());
     Serial.println("Undocked.");
   }
   if (signal && !docked) {
@@ -1246,13 +1312,14 @@ void loop() {
       waitingToDock = true;
       dockActiveSince = millis();
     }
-    if (millis() - dockActiveSince >= minDockMs && dockPresent()) {
+    if (CapturePolicy::dockConfirmed(signal, millis(), dockActiveSince) && dockPresent()) {
       stopCapture();
       setCpuFrequencyMhz(160);
       docked = true;
       dockStartedUs = observedUndocked && !usbBench && !dockClearFailed ? esp_timer_get_time() : 0;
       observedUndocked = false;
       if (dockStartedUs) ++dockNumber;
+      batteryGuard.docked();
       chargeState = nullptr;
       chargeWindow = millis();
       chargeEdges = 0;
@@ -1275,12 +1342,7 @@ void loop() {
     buttonRaw = buttonPressed = buttonLongHandled = false;
     dockTick();
   } else {
-    if (!usbBench && !signal && (!haveUndockedSample || millis() - undockedAt >= 60000)) {
-      undockedMv = sampleAdc() * 2;
-      undockedAt = millis();
-      undockedUtc = syncedClock() ? static_cast<uint64_t>(time(nullptr)) * 1000 : 0;
-      haveUndockedSample = true;
-    }
+    if (batterySense && !signal && stableDockRelease()) tickUndockedBattery();
     if (usbMicTest) {
       if (testCaptureRequested) {
         testCaptureRequested = false;
@@ -1294,9 +1356,11 @@ void loop() {
         Serial.println("Microphone test ended. Capture is idle.");
       }
     } else {
-      if (!signal) handleButton();
-      if (!capturing && !signal && !captureFault && !storageFull && !recordingPaused && deviceSettings.enabled)
-        startCapture();
+      const bool released = stableDockRelease();
+      if (!signal && released) handleButton();
+      if (!capturing && CapturePolicy::canStart(
+          signal, released, captureFault || storageFull || recordingPaused || batteryGuard.low(),
+          deviceSettings.enabled)) startCapture();
     }
     if (capturing) captureBlock();
   }

@@ -258,7 +258,6 @@ String hexDigest(const uint8_t *data, size_t size) {
 bool validSecurityConfig() {
   uint8_t decoded[32];
   if (Config::hmacKey[0] && !decodeKey(Config::hmacKey, decoded)) return false;
-  if (Config::enableMicrophone && (!Config::useTls || !Config::hmacKey[0])) return false;
   if (!Config::useTls) return true;
   return Config::serverHost[0] && Config::serverCertificate[0] && decodeKey(Config::certificateSha256, decoded);
 }

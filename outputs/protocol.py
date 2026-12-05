@@ -39,6 +39,7 @@ class Metadata(BaseModel):
     sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     complete: bool
     settings_revision: Offset | None = None
+    segment_seconds: Annotated[int, Field(ge=15, le=300)] | None = None
     dropped_samples: Offset | None = None
     battery_mv: Annotated[int, Field(ge=0, le=6000)] | None = None
 

@@ -196,7 +196,7 @@ class Store:
         recording = (metadata.device_id, metadata.recording_id)
         key = (*recording, metadata.segment_seq)
         receipt = stable_id(*key)
-        optional = {"settings_revision", "dropped_samples", "battery_mv"}
+        optional = {"settings_revision", "segment_seconds", "dropped_samples", "battery_mv"}
         canonical = json.dumps(metadata.model_dump(exclude={key for key in optional if getattr(metadata, key) is None}),
                                sort_keys=True, separators=(",", ":"))
         metadata_digest = sha256(canonical.encode("ascii"))

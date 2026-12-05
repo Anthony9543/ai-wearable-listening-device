@@ -185,7 +185,7 @@ bool receiptMatches(Client &client, JsonDocument &meta, size_t pcmBytes, bool *r
     if (parsed && Config::useTls && Config::hmacKey[0] && status >= 400 && status < 500) {
       for (const char *known : {"SEGMENT_CONFLICT", "FINAL_SEGMENT_CONFLICT", "UNSUPPORTED_FORMAT",
                                "PCM_LENGTH_MISMATCH", "INVALID_BOOKMARK", "CHECKSUM_MISMATCH",
-                               "INVALID_METADATA", "UPLOAD_TOO_LARGE"}) {
+                               "INVALID_METADATA", "UPLOAD_TOO_LARGE", "INVALID_ADPCM", "RECORDING_SEAL_CONFLICT"}) {
         if (!strcmp(code, known)) terminalError = known;
       }
     }
@@ -196,8 +196,9 @@ bool receiptMatches(Client &client, JsonDocument &meta, size_t pcmBytes, bool *r
   const char *receipt = ack["receipt_id"] | "";
   uint8_t decoded[32];
   const bool terminal = status == 410 && Config::useTls && Config::hmacKey[0] && ack["status"] == "deleted";
+  const char *lengthField = meta["codec"] == "ima_adpcm" ? "wire_bytes" : "pcm_bytes";
   const bool stored = status == 200 && decodeKey(receipt, decoded) && ack["status"] == "stored" &&
-                      ack["pcm_bytes"].is<size_t>() && ack["pcm_bytes"].as<size_t>() == pcmBytes;
+                      ack[lengthField].is<size_t>() && ack[lengthField].as<size_t>() == pcmBytes;
   return dockPresent() && (terminal || stored) &&
          ack["device_id"] == meta["device_id"] && ack["recording_id"] == meta["recording_id"] &&
          ack["segment_seq"] == meta["segment_seq"] && ack["sha256"] == meta["sha256"];

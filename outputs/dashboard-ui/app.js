@@ -162,7 +162,7 @@ function settings(device) {
     +field('segment_seconds','Chunk length (seconds)',numeric('segment_seconds',15,300,d.revision?d.segment_seconds:''),v=>v+' s',
       d.revision?'':'Choose a length for the first saved revision. Production 1.3.0 defaults to 60 seconds.')
     +field('led_brightness','LED brightness (%)',numeric('led_brightness',0,100),v=>v?v+'%':'Off','0 turns the LED off, including fault indications.')
-    +field('voice_sensitivity','Voice sensitivity',numeric('voice_sensitivity',0,100),String,'Reserved for future voice detection.')
+    +field('voice_sensitivity','Voice sensitivity',numeric('voice_sensitivity',0,100),String,'Higher values admit quieter speech. Applied per capture settings revision.')
     +'</div><div class="settings-foot"><button type="submit" class="primary">Queue settings</button><span class="hint">Applies after the device drains its upload queue.</span></div></form>';
 }
 function viewName() {

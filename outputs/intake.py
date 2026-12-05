@@ -26,6 +26,7 @@ from protocol import (
     ENDPOINT, FULL_BYTES, MAX_BODY, MAX_METADATA, RATE, SAMPLE_BYTES,
     Rejected, parse_metadata, sha256, signature, unique_object,
 )
+from ima_adpcm import decode
 from storage import Store
 from device_control import latest, register_routes, report_failure
 
@@ -74,15 +75,23 @@ def verify_and_store(store, keys, signed, raw, audio, state=None, declared_devic
 
     if (meta.format.sample_rate, meta.format.bits, meta.format.channels) != (RATE, 16, 1):
         raise Rejected(422, "UNSUPPORTED_FORMAT", "Phase 1 requires 16 kHz signed little-endian 16-bit mono PCM")
+    wire_bytes = len(audio)
+    if meta.codec == "ima_adpcm":
+        if sha256(audio) != meta.sha256:
+            raise Rejected(422, "CHECKSUM_MISMATCH", "The transmitted audio SHA-256 differs from the sidecar")
+        try:
+            audio = decode(audio, expected_bytes // SAMPLE_BYTES)
+        except ValueError as exc:
+            raise Rejected(422, "INVALID_ADPCM", "ADPCM blocks do not match the signed capture length") from exc
     if (meta.complete and len(audio) != expected_bytes) or (
         not meta.complete and (not 0 < len(audio) < expected_bytes or len(audio) % SAMPLE_BYTES)
     ):
         raise Rejected(422, "PCM_LENGTH_MISMATCH", "PCM must contain the required number of whole samples")
     if any(offset >= len(audio) // SAMPLE_BYTES for offset in meta.bookmarks):
         raise Rejected(422, "INVALID_BOOKMARK", "Bookmark offsets must point to a sample in this segment")
-    if sha256(audio) != meta.sha256:
+    if meta.codec != "ima_adpcm" and sha256(audio) != meta.sha256:
         raise Rejected(422, "CHECKSUM_MISMATCH", "The calculated PCM SHA-256 differs from the sidecar")
-    return store.put(meta, raw, audio)
+    return store.put(meta, raw, audio, wire_bytes=wire_bytes if meta.codec == "ima_adpcm" else None)
 
 
 def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):

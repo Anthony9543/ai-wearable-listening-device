@@ -38,6 +38,7 @@ class Metadata(BaseModel):
     bookmarks: list[Offset]
     sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
     complete: bool
+    codec: Literal["pcm_s16le", "ima_adpcm"] | None = None
     speech_score: Annotated[int, Field(ge=0, le=100)] | None = None
     recording_end_seq: Annotated[int, Field(ge=0, le=300)] | None = None
     settings_revision: Offset | None = None

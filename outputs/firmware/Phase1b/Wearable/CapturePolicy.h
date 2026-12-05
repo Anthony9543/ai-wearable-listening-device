@@ -12,6 +12,10 @@ constexpr bool dockConfirmed(bool signal, uint32_t now, uint32_t activeSince, ui
   return signal && now - activeSince >= delay;
 }
 
+constexpr bool releaseConfirmed(bool released, uint32_t now, uint32_t since, uint32_t delay) {
+  return released && now - since >= delay;
+}
+
 constexpr bool canStart(bool dockActive, bool dockReleased, bool blocked, bool enabled) {
   return !dockActive && dockReleased && !blocked && enabled;
 }

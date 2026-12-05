@@ -12,6 +12,7 @@ param(
     [switch]$BenchUsbPower,
     [switch]$BenchUsbMicrophone,
     [switch]$BatterySense,
+    [switch]$PcmCodec,
     [ValidateSet(8,20,28,34,44,52,60,68,74,76,78)][int]$BenchWifiTxPowerQuarterDbm = 68,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')][string]$DeviceId = 'xiao-01',
     [switch]$EnableMicrophone
@@ -94,7 +95,7 @@ if ($BenchUsbPower) {
 $sketch = Join-Path $private "$variant/Wearable"
 New-Item -Path $sketch -ItemType Directory -Force | Out-Null
 $source = 'Phase1b/Wearable'
-foreach ($name in @('Wearable.ino', 'Upload.h', 'Upload.cpp', 'CapturePolicy.h', 'SpeechScore.h', 'Config.example.h')) {
+foreach ($name in @('Wearable.ino', 'Upload.h', 'Upload.cpp', 'CapturePolicy.h', 'SpeechScore.h', 'ImaAdpcm.h', 'Config.example.h')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "$source/$name") -Destination $sketch
 }
 @"
@@ -102,6 +103,7 @@ foreach ($name in @('Wearable.ino', 'Upload.h', 'Upload.cpp', 'CapturePolicy.h',
 #define BENCH_USB_POWER $(if ($BenchUsbPower) { 1 } else { 0 })
 #define BENCH_USB_MIC_TEST $(if ($BenchUsbMicrophone) { 1 } else { 0 })
 #define BENCH_SYNTHETIC_PCM $(if ($syntheticBench) { 1 } else { 0 })
+#define WEARABLE_PCM_CODEC $(if ($PcmCodec) { 1 } else { 0 })
 #define WEARABLE_BATTERY_SENSE $(if ($BatterySense) { 1 } else { 0 })
 #define BENCH_WIFI_TX_QUARTER_DBM $BenchWifiTxPowerQuarterDbm
 namespace Config {

@@ -24,11 +24,10 @@ class SpeechScore {
   }
 
   unsigned percent() const { return frames_ ? 100 * speech_ / frames_ : 0; }
-  static bool likely(unsigned score) { return score >= 5; }
+  static bool prioritize(unsigned score) { return score >= 5; }
 
  private:
   unsigned floor_ = 80, samples_ = 0, energy_ = 0, active_ = 0, crossings_ = 0;
   unsigned frames_ = 0, speech_ = 0;
   int sign_ = 0;
 };
-

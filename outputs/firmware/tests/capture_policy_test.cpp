@@ -9,6 +9,10 @@ int main() {
   static_assert(!dockConfirmed(false, 2100, 100));
   static_assert(dockConfirmed(true, 100, UINT32_MAX - 1899));
   static_assert(!dockConfirmed(true, 2099, 2050));
+  static_assert(!releaseConfirmed(true, 2000099, 100, 2000000));
+  static_assert(releaseConfirmed(true, 2000100, 100, 2000000));
+  static_assert(!releaseConfirmed(false, 2000100, 100, 2000000));
+  static_assert(!releaseConfirmed(true, 2000100, 1900000, 2000000));
   static_assert(canStart(false, true, false, true));
   static_assert(!canStart(false, false, false, true));
   static_assert(!canStart(true, true, false, true));

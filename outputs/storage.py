@@ -199,11 +199,11 @@ class Store:
             with connection:
                 yield connection
 
-    def put(self, metadata, raw, audio):
+    def put(self, metadata, raw, audio, *, wire_bytes=None):
         recording = (metadata.device_id, metadata.recording_id)
         key = (*recording, metadata.segment_seq)
         receipt = stable_id(*key)
-        optional = {"settings_revision", "segment_seconds", "dropped_samples", "battery_mv", "speech_score", "recording_end_seq"}
+        optional = {"settings_revision", "segment_seconds", "dropped_samples", "battery_mv", "speech_score", "recording_end_seq", "codec"}
         canonical = json.dumps(metadata.model_dump(exclude={key for key in optional if getattr(metadata, key) is None}),
                                sort_keys=True, separators=(",", ":"))
         metadata_digest = sha256(canonical.encode("ascii"))
@@ -270,5 +270,6 @@ class Store:
             "status": "stored", "receipt_id": receipt, "device_id": metadata.device_id,
             "recording_id": metadata.recording_id, "segment_seq": metadata.segment_seq,
             "sha256": metadata.sha256, "pcm_bytes": len(audio),
+            **({"wire_bytes": wire_bytes} if wire_bytes is not None else {}),
         }
 

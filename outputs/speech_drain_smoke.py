@@ -5,6 +5,7 @@ import hashlib
 from itertools import chain
 import json
 from pathlib import Path
+from datetime import datetime, timezone
 import sqlite3
 import subprocess
 import sys
@@ -16,6 +17,8 @@ from ima_adpcm import BLOCK
 from protocol import ENDPOINT, RATE, sha256
 from storage import Store
 from worker import next_job
+from dashboard import create_app as dashboard_app
+from fastapi.testclient import TestClient
 
 HERE = Path(__file__).resolve().parent
 DEVICE = "fake-xiao"
@@ -28,16 +31,17 @@ def silence(samples):
 
 
 def cases(count, quiet, voice):
+    started = int(time.time()) - count * 60
     groups = [min(10, count - first) for first in range(0, count, 10)]
-    for speech in (True, False):
-        for group, total in enumerate(groups):
-            for seq in range(total):
-                if (seq == min(1, total - 1)) != speech:
-                    continue
-                audio = voice if speech else quiet
-                _, sidecar = segment(f"mic-synthetic-{group}", seq, device=DEVICE, speech=audio)
-                yield audio, changed(sidecar, segment_seconds=60, recording_end_seq=total - 1,
-                                     codec="ima_adpcm", speech_score=55 if speech else 0, sha256=sha256(audio))
+    for group in [*reversed(range(0,len(groups),2)), *range(1,len(groups),2)]:
+        total = groups[group]
+        for seq in range(total):
+            speech = group % 2 == 0 and seq == min(1,total-1)
+            audio = voice if speech else quiet
+            _, sidecar = segment(f"mic-synthetic-{group}", seq, device=DEVICE, speech=audio)
+            captured = datetime.fromtimestamp(started+(group*10+seq)*60,timezone.utc).isoformat()
+            yield audio, changed(sidecar, start_time=captured, segment_seconds=60, recording_end_seq=total-1,
+                                 codec="ima_adpcm", speech_score=55 if speech else 0, sha256=sha256(audio))
 
 
 def stop_fixture_process(process):
@@ -65,7 +69,7 @@ def serve_fixture(root, port, extra):
     time.sleep(.5)
 
 
-def run(root, certificate, key_path, count, quiet, voice, model):
+def run(root, certificate, key_path, count, quiet, voice, model, mode):
     data = root / "data"
     keys = root / "synthetic-keys.json"
     keys.write_text(json.dumps({DEVICE: TEST_KEY.hex()}), encoding="utf-8")
@@ -83,6 +87,7 @@ def run(root, certificate, key_path, count, quiet, voice, model):
                 worker = subprocess.Popen([
                     sys.executable, "-B", str(HERE / "worker.py"), "--data-dir", str(data), "--model-dir", str(model),
                     "--cpu-threads", "2", "--settle-seconds", "0",
+                    "--no-defer-during-drain" if mode=="on" else "--defer-during-drain",
                 ], stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW)
             try:
                 connection = PinnedConnection("127.0.0.1", port, certificate, pin)
@@ -99,7 +104,12 @@ def run(root, certificate, key_path, count, quiet, voice, model):
                 bytes_sent = 0
                 source_port = None
                 started = time.perf_counter()
-                with closing(sqlite3.connect(data_url, uri=True)) as db:
+                with closing(sqlite3.connect(data_url, uri=True)) as db, TestClient(
+                        dashboard_app(data), base_url="http://127.0.0.1:8766") as dashboard:
+                    def visible_words():
+                        response = dashboard.get("/api/overview")
+                        assert response.status_code == 200
+                        return any(row.get("speech") == "words" for row in response.json()["recordings"])
                     for index, (audio, raw) in enumerate(chain((first,), pending)):
                         body, headers = wire.multipart(audio, raw)
                         connection.request("POST", ENDPOINT, body, headers)
@@ -116,8 +126,8 @@ def run(root, certificate, key_path, count, quiet, voice, model):
                             if count >= 10:
                                 assert next_job(store, 0, False, 0) is None, "Out-of-order group published early"
                         if worker and first_transcribed is None and db.execute(
-                            "SELECT 1 FROM segment_speech WHERE utterances <> '[]' LIMIT 1"
-                        ).fetchone():
+                            "SELECT result_path FROM recordings WHERE result_engine='faster-whisper' AND done_revision=revision LIMIT 1"
+                        ).fetchone() and visible_words():
                             first_transcribed = time.perf_counter() - started
                     drain = time.perf_counter() - started
                     body, headers = wire.multipart(*first)
@@ -127,17 +137,22 @@ def run(root, certificate, key_path, count, quiet, voice, model):
                     assert db.execute("SELECT COUNT(*) FROM segments").fetchone()[0] == count
                     until = time.monotonic() + 30
                     while worker and first_transcribed is None and time.monotonic() < until and worker.poll() is None:
-                        if db.execute("SELECT 1 FROM segment_speech WHERE utterances <> '[]' LIMIT 1").fetchone():
+                        if visible_words():
                             first_transcribed = time.perf_counter() - started
                         else:
                             time.sleep(.1)
                 connection.close()
                 if worker:
-                    assert first_transcribed is not None, "Worker did not transcribe the synthetic speech"
+                    assert first_transcribed is not None, "Worker did not publish a synthetic transcript"
+                    with TestClient(dashboard_app(data), base_url="http://127.0.0.1:8766") as dashboard:
+                        response = dashboard.get("/api/overview")
+                        assert response.status_code == 200
+                        assert any(row.get("speech") == "words" for row in response.json()["recordings"])
+                    assert time.perf_counter() - started < 300, "Dashboard speech target missed"
                 else:
                     assert next_job(store, 0, False, 0) is not None, "Complete sealed recording not ready"
                 print(f"PASS {count} chunks over one socket after interrupted upload; "
-                      f"worker={'on' if worker else 'off'}, drain={drain:.2f} s, "
+                      f"worker={mode}, drain={drain:.2f} s, "
                       f"receive={bytes_sent/1024/drain:.0f} KiB/s, "
                       f"first speech={first_transcribed if worker else 'n/a'}", flush=True)
             finally:
@@ -159,6 +174,6 @@ if __name__ == "__main__":
     samples = args.pcm.stat().st_size // 2
     voiced = args.adpcm.read_bytes() + silence(60 * RATE - samples)
     quiet = silence(60 * RATE)
-    for model in (None, args.model):
+    for mode,model in (('off',None),('on',args.model),('deferred',args.model)):
         with tempfile.TemporaryDirectory(dir=args.root, prefix="drain-140-") as directory:
-            run(Path(directory), args.certificate, args.key, args.chunks, quiet, voiced, model)
+            run(Path(directory), args.certificate, args.key, args.chunks, quiet, voiced, model, mode)

@@ -16,6 +16,16 @@ constexpr bool releaseConfirmed(bool released, uint32_t now, uint32_t since, uin
   return released && now - since >= delay;
 }
 
+constexpr bool validSeal(bool parsed, uint64_t persisted, uint64_t highest) {
+  return parsed && persisted >= highest && persisted <= 300;
+}
+constexpr bool acceptsProtocol(unsigned protocol, bool pcm, bool adpcm) {
+  return protocol >= 2 && pcm && adpcm;
+}
+constexpr bool idleUploadSocket(uint32_t now, uint32_t lastUsed) {
+  return now - lastUsed > 10000;
+}
+
 constexpr bool canStart(bool dockActive, bool dockReleased, bool blocked, bool enabled) {
   return !dockActive && dockReleased && !blocked && enabled;
 }

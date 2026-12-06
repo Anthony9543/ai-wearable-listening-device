@@ -13,6 +13,15 @@ int main() {
   static_assert(releaseConfirmed(true, 2000100, 100, 2000000));
   static_assert(!releaseConfirmed(false, 2000100, 100, 2000000));
   static_assert(!releaseConfirmed(true, 2000100, 1900000, 2000000));
+  static_assert(!validSeal(false,9,4));
+  static_assert(!validSeal(true,3,4));
+  static_assert(validSeal(true,4,4));
+  static_assert(!validSeal(true,UINT32_MAX,4));
+  static_assert(!acceptsProtocol(0,false,false));
+  static_assert(!acceptsProtocol(2,true,false));
+  static_assert(acceptsProtocol(2,true,true));
+  static_assert(!idleUploadSocket(10100,100));
+  static_assert(idleUploadSocket(10101,100));
   static_assert(canStart(false, true, false, true));
   static_assert(!canStart(false, false, false, true));
   static_assert(!canStart(true, true, false, true));

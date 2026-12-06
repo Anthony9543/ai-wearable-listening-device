@@ -31,6 +31,7 @@ class Metadata(BaseModel):
     recording_id: Identifier
     segment_seq: Offset
     boot_id: Identifier
+    boot_ms: Offset | None = None
     format: AudioFormat
     start_time: str | None
     time_confidence: Literal["synced", "uncertain"]

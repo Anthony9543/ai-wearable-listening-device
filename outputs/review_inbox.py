@@ -128,8 +128,8 @@ def initialize_inbox(db):
 def audio_evidence(root, source, device, recording, revision, utterances):
     segments = []
     offset = 0
-    for seq, receipt, size, ingested in source.execute(
-        """SELECT segment_seq,receipt_id,pcm_bytes,ingested_at FROM segments
+    for seq, receipt, size, ingested, wall in source.execute(
+        """SELECT segment_seq,receipt_id,pcm_bytes,ingested_at,recorded_start_wall FROM segments
            WHERE device_id=? AND recording_id=? ORDER BY segment_seq""", (device, recording)
     ):
         seconds = size / (RATE * SAMPLE_BYTES)
@@ -140,7 +140,7 @@ def audio_evidence(root, source, device, recording, revision, utterances):
                 captured = datetime.fromisoformat(meta["start_time"]).timestamp()
         except (OSError, ValueError, TypeError, KeyError):
             pass
-        segments.append((seq, offset, offset + seconds, captured, ingested))
+        segments.append((seq, offset, offset + seconds, wall if wall is not None else captured, ingested))
         offset += seconds
 
     spans = []

@@ -129,15 +129,15 @@ function recordings() {
   let lastDay;
   let rows = '';
   for (const rec of data.recordings.filter(r=>r.device_id===selected)) {
-    const day = dates.format(new Date(rec.timestamp*1000));
+    const day = rec.timestamp==null?'Date unknown':dates.format(new Date(rec.timestamp*1000));
     if (lastDay!==day) rows += '<div class="day-title">'+escape(day)+'</div>';
     lastDay = day;
     const audio = keyPath(rec.device_id,rec.recording_id)+'/audio';
     const speechLabel = {words:'Words transcribed',no_speech:'No speech detected',no_words:'No words transcribed'}[rec.speech];
-    const label = speechLabel || {'faster-whisper':'Transcribed',stub:'Stub',queued:'Queued',failed:'Failed'}[rec.state] || 'Queued';
+    const label = rec.upload_expected > rec.upload_received && rec.state==='queued' ? 'Uploading '+rec.upload_received+'/'+rec.upload_expected : {'faster-whisper':rec.partial?'Partial transcript':'Transcribed',stub:'Stub',queued:'Queued',failed:'Failed'}[rec.state] || 'Queued';
     const marks = rec.bookmarks.map(t=>'<button data-mark="'+t+'" '+(rec.playable?'':'disabled')+' title="Seek to bookmark">'+duration(t)+'</button>').join('');
-    rows += '<article class="track" data-recording="'+escape(rec.recording_id)+'"><div><strong>'+escape(rec.recording_id)+'</strong><small title="'+escape(new Date(rec.timestamp*1000).toLocaleString())+'">'+escape(clock(rec.timestamp))+(rec.time_uncertain?' · upload time':'')+'</small>'+(rec.tag?'<small class="review-tag">'+escape(rec.tag)+'</small>':'')+'</div><span class="metric">'+lengthLabel(rec.seconds)+'</span>'
-      +badge(label,rec.speech==='words'?'good':rec.state==='failed'?'error':rec.state==='queued'?'warn':'')+
+    rows += '<article class="track" data-recording="'+escape(rec.recording_id)+'"><div title="'+escape(rec.recording_id)+'"><strong>'+escape((rec.timestamp==null?'Time unknown':clock(rec.timestamp))+' · '+lengthLabel(rec.seconds)+(rec.boot!=null?' · boot '+rec.boot+' #'+rec.recording_number:''))+'</strong>'+(rec.time_uncertain?'<small>Time approximate</small>':'')+(rec.tag?'<small class="review-tag">'+escape(rec.tag)+'</small>':'')+'</div><span class="metric">'+lengthLabel(rec.seconds)+'</span>'
+      +'<div>'+badge(label,rec.state==='failed'?'error':rec.state==='queued'?'warn':'')+(speechLabel?badge(speechLabel,rec.speech==='words'?'good':''):'')+'</div>'+
       '<div class="marks" aria-label="Bookmarks">'+(marks||'<small>No bookmarks</small>')+'</div>'+
       (rec.playable?'<audio controls preload="none" src="'+escape(audio)+'" aria-label="Play '+escape(rec.recording_id)+'"></audio>':'<small>'+(rec.pruned?'Audio expired':'WAV pending')+'</small>')+
       '<div class="row-actions"><button data-transcript="'+escape(rec.recording_id)+'">Review</button><button '+(rec.pruned?'disabled ':'')+'data-rerun="'+escape(rec.recording_id)+'">Re-run speech filter</button><button class="danger" data-delete="'+escape(rec.recording_id)+'">Delete</button></div></article>';

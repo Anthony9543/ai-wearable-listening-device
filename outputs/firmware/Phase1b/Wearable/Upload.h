@@ -6,6 +6,7 @@ String randomHex();
 String hexDigest(const uint8_t *data, size_t size);
 bool validSecurityConfig();
 bool syncPinnedClock();
+bool serverSupportsCaptureProtocol();
 bool deviceControl(const char *path, JsonDocument &payload, JsonDocument &response);
 const char *lastUploadError();
 const char *terminalUploadRejection();

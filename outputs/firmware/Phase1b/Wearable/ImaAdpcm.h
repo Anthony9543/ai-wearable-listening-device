@@ -24,6 +24,12 @@ inline unsigned encodedBytes(unsigned samples) {
   return headerBytes + samples / 2;
 }
 
+inline unsigned intactSamples(const uint8_t *header, size_t wireRemaining, size_t samplesRemaining) {
+  if (wireRemaining < headerBytes) return 0;
+  const unsigned count = sampleCount(header);
+  return count && count <= samplesRemaining && encodedBytes(count) <= wireRemaining ? count : 0;
+}
+
 inline size_t encode(const int16_t *pcm, unsigned samples, uint8_t *output, int &index) {
   if (!samples || samples > blockSamples || index < 0 || index > 88) return 0;
   int predictor = pcm[0];

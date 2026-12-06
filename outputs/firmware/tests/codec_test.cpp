@@ -21,6 +21,14 @@ int main(int argc, char **argv) {
   assert(!SpeechScore::prioritize(click.percent()));
   assert(!SpeechScore::prioritize(noise.percent()));
   assert(SpeechScore::prioritize(voice.percent()));
+  uint8_t empty[ImaAdpcm::headerBytes]{};
+  uint8_t junk[ImaAdpcm::headerBytes]{255,255,255,255,255,255};
+  uint8_t valid[ImaAdpcm::headerBytes]{0,0,0,0,64,1};
+  assert(ImaAdpcm::intactSamples(valid,166,320)==320);
+  assert(!ImaAdpcm::intactSamples(empty,6,320));
+  assert(!ImaAdpcm::intactSamples(junk,6,320));
+  assert(!ImaAdpcm::intactSamples(valid,3,320));
+  assert(!ImaAdpcm::intactSamples(valid,165,320));
   if (argc == 1) return 0;
   int16_t scoreAudio[4096];
   for (unsigned i = 0; i < 4096; ++i) scoreAudio[i] = int16_t(2500 * std::sin(i * 0.085));

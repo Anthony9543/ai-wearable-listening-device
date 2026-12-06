@@ -5,6 +5,7 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <esp_wifi.h>
 #include <esp_mac.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
@@ -163,6 +164,7 @@ volatile bool physicalReleased = false, physicalReleaseLatched = false;
 volatile uint32_t physicalReleaseUs = 0;
 int effectiveTxQuarterDbm = -1;
 String lastRejectedCode;
+String terminalRecording;
 const char *bootResetName = "UNKNOWN";
 uint64_t resetCount = 0;
 uint64_t bootSamples = 0;
@@ -219,6 +221,7 @@ struct QueuedChunk {
   String path;
   bool speech;
   int finalSequence;
+  bool speechRecording = false;
 };
 std::vector<QueuedChunk> uploadQueue;
 bool uploadQueueLoaded = false;
@@ -497,7 +500,7 @@ bool finalizeSegment(const String &base, size_t bytes, const String &digest, int
   meta.remove("_target_bytes");
   if (lost >= 0) {
     meta["dropped_samples"] = lost;
-    if (meta["speech_score"].is<unsigned>()) meta["speech_score"] = speechScore.percent();
+    if (meta["codec"].is<const char *>()) meta["speech_score"] = speechScore.percent();
   }
   meta["complete"] = bytes == target;
   JsonArray bookmarks = meta["bookmarks"].to<JsonArray>();
@@ -553,11 +556,9 @@ bool recoverSegment(const String &base) {
       feedLoopWatchdog();
       uint8_t header[ImaAdpcm::headerBytes];
       good = fread(header, 1, sizeof header, file) == sizeof header;
-      const unsigned samples = good ? ImaAdpcm::sampleCount(header) : 0;
-      if (!samples || bytes + samples * sampleBytes > target) {
-        good = false;
-        break;
-      }
+      const unsigned samples = good ? ImaAdpcm::intactSamples(
+          header, fileBytes - wireBytes, (target - bytes) / sampleBytes) : 0;
+      if (!samples) break;
       const unsigned blockBytes = ImaAdpcm::encodedBytes(samples);
       if (blockBytes > fileBytes - wireBytes) break;
       good = fseek(file, blockBytes - sizeof header, SEEK_CUR) == 0;
@@ -646,6 +647,7 @@ bool openSegment() {
   meta["recording_id"] = recordingId;
   meta["segment_seq"] = sequence;
   meta["boot_id"] = bootId;
+  meta["boot_ms"] = static_cast<uint64_t>(esp_timer_get_time() / 1000);
   meta["format"]["sample_rate"] = sampleRate;
   meta["format"]["bits"] = 16;
   meta["format"]["channels"] = 1;
@@ -665,7 +667,7 @@ bool openSegment() {
   if (haveUndockedSample && undockedMv >= 2500 && undockedMv <= 4500) meta["battery_mv"] = undockedMv;
   activeLimit = chunkBytes();
   if (production) meta["segment_seconds"] = deviceSettings.segmentSeconds;
-  meta["speech_score"] = 0;
+  meta["speech_score"] = nullptr;
   meta["codec"] = adpcmCapture ? "ima_adpcm" : "pcm_s16le";
   if (deviceSettings.revision) meta["settings_revision"] = deviceSettings.revision;
   meta["_target_bytes"] = activeLimit;
@@ -959,8 +961,7 @@ bool loadUploadQueue() {
     if (name.startsWith("mic-") && ((usbBench && !usbMicTest) || !Config::useTls || !Config::hmacKey[0])) continue;
     const String path = String(queueDir) + "/" + name.substring(0, name.length() - 5);
     const String group = recordingBase(path);
-    if (std::find(unfinished.begin(), unfinished.end(), group) == unfinished.end())
-      uploadQueue.push_back({path, false, -1});
+    uploadQueue.push_back({path, false, -1});
   }
   closedir(directory);
   if (!scanned) return false;
@@ -973,15 +974,15 @@ bool loadUploadQueue() {
     const String group = recordingBase(uploadQueue[first].path);
     size_t end = first + 1;
     while (end < uploadQueue.size() && recordingBase(uploadQueue[end].path) == group) ++end;
-    bool needsSeal = false;
+    bool needsSeal = false, speechRecording = false;
     for (size_t i = first; i < end; ++i) {
       feedLoopWatchdog();
       JsonDocument meta;
       String raw;
-      if (readJson(uploadQueue[i].path + ".json", raw, meta) && meta["speech_score"].is<unsigned>()) {
+      if (readJson(uploadQueue[i].path + ".json", raw, meta) && meta["codec"].is<const char *>()) {
         uploadQueue[i].finalSequence = 0;
         uploadQueue[i].speech = SpeechScore::prioritize(meta["speech_score"].as<unsigned>());
-        if (uploadQueue[i].speech) ++drainSpeechPending;
+        speechRecording |= uploadQueue[i].speech;
         needsSeal = true;
       }
     }
@@ -991,18 +992,28 @@ bool loadUploadQueue() {
       JsonDocument seal;
       String raw;
       if (exists(path)) {
-        if (!readJson(path, raw, seal) || !seal["seq"].is<unsigned>() || seal["seq"].as<unsigned>() < highest)
-          return false;
+        const bool parsed = readJson(path, raw, seal) && seal["seq"].is<unsigned>();
+        if (!CapturePolicy::validSeal(parsed, seal["seq"] | 0U, highest)) {
+          Serial.println("Invalid persisted recording seal; retaining this group and draining others.");
+          uploadQueue.erase(uploadQueue.begin() + first, uploadQueue.begin() + end);
+          continue;
+        }
       } else {
         seal["seq"] = highest;
       }
       for (size_t i = first; i < end; ++i)
         if (uploadQueue[i].finalSequence >= 0) uploadQueue[i].finalSequence = seal["seq"].as<unsigned>();
     }
+    for (size_t i = first; i < end; ++i) {
+      uploadQueue[i].speechRecording = speechRecording;
+      if (uploadQueue[i].speech) ++drainSpeechPending;
+    }
     first = end;
   }
   std::sort(uploadQueue.begin(), uploadQueue.end(), [](const QueuedChunk &a, const QueuedChunk &b) {
-    return a.speech != b.speech ? a.speech : uploadBefore(a.path, b.path);
+    if (a.speechRecording != b.speechRecording) return a.speechRecording;
+    if (a.speechRecording && recordingBase(a.path) != recordingBase(b.path)) return uploadBefore(b.path, a.path);
+    return uploadBefore(a.path, b.path);
   });
   drainTotal = drainSent + uploadQueue.size();
   Serial.printf("Queue scan: %lu us, %u pending chunks\n",
@@ -1012,6 +1023,7 @@ bool loadUploadQueue() {
 
 void advanceUploadQueue(bool processed) {
   const bool speech = uploadQueue.front().speech;
+  const bool priority = uploadQueue.front().speechRecording;
   if (processed) {
     const String group = recordingBase(uploadQueue.front().path);
     uploadQueue.erase(uploadQueue.begin());
@@ -1025,7 +1037,7 @@ void advanceUploadQueue(bool processed) {
         })) discard(group + ".last");
   } else {
     const auto end = std::find_if(uploadQueue.begin(), uploadQueue.end(),
-                                  [speech](const QueuedChunk &chunk) { return chunk.speech != speech; });
+                                  [priority](const QueuedChunk &chunk) { return chunk.speechRecording != priority; });
     std::rotate(uploadQueue.begin(), uploadQueue.begin() + 1, end);
   }
 }
@@ -1085,6 +1097,8 @@ bool recordTerminalRejection(const String &base, const char *code) {
   if (!written || !closed || ++count < terminalRetries) return false;
   if (rename((base + ".json").c_str(), (base + ".reject").c_str()) != 0) return false;
   lastRejectedCode = code;
+  const String group = recordingBase(base);
+  terminalRecording = group.substring(group.lastIndexOf('/') + 1);
   Preferences preferences;
   if (preferences.begin("wearable", false)) preferences.putString("reject-code", lastRejectedCode);
   Serial.printf("Quarantined a rejected segment after %u terminal responses (%s).\n", count, code);
@@ -1113,6 +1127,12 @@ bool sendNext(const QueuedChunk &chunk) {
   const String expected = String(queueDir) + "/" + meta["recording_id"].as<String>() + "-" +
                           String(meta["segment_seq"].as<unsigned>());
   if (base != expected) return false;
+  if (Config::useTls && (meta["codec"].is<const char *>() || meta["speech_score"].is<unsigned>()) &&
+      !serverSupportsCaptureProtocol()) {
+    Serial.println("Intake lacks protocol 2 capability; keeping this chunk on SD. Deploy the PC first.");
+    clockRefreshedThisDock = false;
+    return false;
+  }
   if (chunk.finalSequence >= 0) {
     const String path = recordingBase(base) + ".last";
     if (!exists(path)) {
@@ -1240,6 +1260,7 @@ bool sendDeviceStatus(int queued) {
   report["recording_enabled"] = deviceSettings.enabled && !recordingPaused;
   report["recording_active"] = capturing;
   report["drain_kib_s"] = drainThroughput();
+  if (terminalRecording.length()) report["terminal_recording"] = terminalRecording;
   if (uploadQueueLoaded) {
     report["drain_total"] = drainTotal;
     report["drain_processed"] = drainSent;
@@ -1366,6 +1387,8 @@ void dockTick() {
   }
   if (!wifiWasConnected) {
     wifiWasConnected = true;
+    wifi_ps_type_t mode;
+    if (esp_wifi_get_ps(&mode) == ESP_OK) Serial.printf("Wi-Fi power save mode=%d\n", static_cast<int>(mode));
     Serial.printf("Wi-Fi got IP: attempt=%u elapsed=%lu ms\n", wifiAttempts, (unsigned long)(now - lastNetworkAction));
     uploadFault = false;
   }
@@ -1376,7 +1399,7 @@ void dockTick() {
     uploadFault = !clockRefreshedThisDock;
     if (clockRefreshedThisDock) {
       clockSynced = true;
-      dockTransfer.allowNext();
+      if (serverSupportsCaptureProtocol()) dockTransfer.allowNext();
     } else if (dockPresent()) {
       dockTransfer.defer(millis());
       Serial.printf("Pinned clock sync failed; retry in %lu ms.\n", (unsigned long)dockTransfer.retryDelay());
@@ -1384,6 +1407,14 @@ void dockTick() {
     return;
   }
 
+  if (Config::useTls && !serverSupportsCaptureProtocol()) {
+    if (retryReady) {
+      Serial.println("Intake lacks protocol 2 capability; queue retained. Deploy the PC first.");
+      clockRefreshedThisDock = false;
+      dockTransfer.defer(millis());
+    }
+    return;
+  }
   if (Config::useTls && !initialSettingsAttempted) {
     initialSettingsAttempted = true;
     if (!fetchDeviceSettings()) Serial.println("Dock-start settings fetch failed; drain will continue.");
@@ -1628,6 +1659,7 @@ void loop() {
       lastNetworkAction = millis() - wifiRetryMs;
       dockTransfer = {};
       resetDrainThroughput();
+      terminalRecording = "";
       uploadQueue.clear();
       uploadQueueLoaded = false;
       drainTotal = drainSent = drainSpeechPending = drainSpeechSent = 0;

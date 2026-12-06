@@ -120,7 +120,7 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
 
     @app.get("/v1/time")
     async def server_time():
-        return {"unix_time": int(time.time())}
+        return {"unix_time": int(time.time()), "protocol": 2, "codecs": ["pcm_s16le", "ima_adpcm"]}
 
     @app.post(ENDPOINT)
     async def upload(request: Request):
@@ -159,7 +159,7 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
             budget = min(15, max(0, 600 - (time.perf_counter() - started)))
             try:
                 message = await asyncio.wait_for(request.receive(), timeout=budget)
-            except TimeoutError:
+            except (asyncio.TimeoutError, TimeoutError):
                 outcome = "server_read_timeout"
                 raise MultiPartException("Upload read timed out") from None
             if message["type"] == "http.disconnect":

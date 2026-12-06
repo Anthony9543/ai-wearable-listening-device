@@ -20,6 +20,8 @@ LOG = logging.getLogger("wearable.worker")
 
 
 def lower_worker_priority():
+    if os.name != 'nt':
+        return
     kernel = ctypes.windll.kernel32
     kernel.GetCurrentProcess.restype = ctypes.c_void_p
     kernel.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
@@ -60,7 +62,10 @@ def next_job(store, settle, real_model, queue_grace=120):
                  AND (NOT EXISTS (SELECT 1 FROM segments s WHERE s.device_id=r.device_id
                        AND s.recording_id=r.recording_id AND s.recording_end_seq IS NOT NULL)
                       OR r.revision=(SELECT MAX(s.recording_end_seq)+1 FROM segments s WHERE s.device_id=r.device_id
-                       AND s.recording_id=r.recording_id))
+                       AND s.recording_id=r.recording_id)
+                      OR (r.changed_at<=? AND d.seen_at>=r.changed_at AND (
+                          json_extract(d.payload,'$.queue_count')=0 OR
+                          json_extract(d.payload,'$.terminal_recording')=r.recording_id)))
                  AND ((r.done_revision=0 AND r.result_path IS NOT NULL)
                    OR EXISTS (SELECT 1 FROM segments s WHERE s.device_id=r.device_id
                        AND s.recording_id=r.recording_id AND (s.complete=0 OR s.recording_end_seq IS NOT NULL))
@@ -69,12 +74,12 @@ def next_job(store, settle, real_model, queue_grace=120):
                  AND (r.changed_at<=? OR r.revision - 1 = (SELECT MAX(s.segment_seq) FROM segments AS s
                      WHERE s.device_id = r.device_id AND s.recording_id = r.recording_id))
                ORDER BY r.changed_at, r.device_id, r.recording_id LIMIT 1""",
-            (real_model, now - settle, now, now - queue_grace, now - queue_grace),
+            (real_model, now - settle, now, now - queue_grace, now - queue_grace, now - queue_grace),
         ).fetchone()
         if job is None:
             return None
         segments = connection.execute(
-            """SELECT receipt_id, segment_seq, pcm_bytes, complete FROM segments
+            """SELECT receipt_id, segment_seq, pcm_bytes, complete, recording_end_seq FROM segments
                WHERE device_id = ? AND recording_id = ? ORDER BY segment_seq""",
             (job["device_id"], job["recording_id"]),
         ).fetchall()
@@ -91,6 +96,9 @@ def segment_gaps(segments):
                          "audio_offset_s": samples / RATE})
         next_seq = seq + 1
         samples += segment["pcm_bytes"] // SAMPLE_BYTES
+    last = segments[-1]['recording_end_seq'] if segments and 'recording_end_seq' in segments[-1].keys() else None
+    if last is not None and next_seq <= last:
+        gaps.append({'first_missing_seq': next_seq, 'last_missing_seq': last, 'audio_offset_s': samples / RATE})
     return gaps
 
 
@@ -207,11 +215,12 @@ def process(store, job, segments, model, labeler=None, rules=None, vad=None):
         transcript["speaker_feedback_hash"] = labeler.feedback_hash
     transcript["moments"] = select_moments(transcript["utterances"], rules if rules is not None else load_rules())
     # Local Qwen may later turn utterances into data-only proposals.
+    gaps = segment_gaps(segments)
     result = {
         "trust": "untrusted_observation",
         "device_id": device, "recording_id": recording, "revision": revision,
         "truncated_final": not segments[-1]["complete"],
-        "gaps": segment_gaps(segments),
+        "gaps": gaps, "partial": bool(gaps),
         "segments": [dict(row) for row in segments],
         "wav_file": wav.name, **transcript,
     }
@@ -225,7 +234,19 @@ def process(store, job, segments, model, labeler=None, rules=None, vad=None):
         )
 
 
-def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None, vad=None):
+def drain_active(store):
+    now = time.time()
+    with store.connect() as db:
+        return bool(db.execute('''SELECT 1 FROM segments s LEFT JOIN device_status d USING(device_id)
+            WHERE (d.seen_at>? AND json_extract(d.payload,'$.uploading')=1)
+               OR (s.ingested_at>? AND (d.seen_at IS NULL OR d.seen_at<s.ingested_at
+                   OR coalesce(json_extract(d.payload,'$.queue_count'),-1)!=0)) LIMIT 1''',
+                               (now-90, now-5)).fetchone())
+
+
+def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None, vad=None, defer_during_drain=True):
+    if model is not None and defer_during_drain and drain_active(store):
+        return False
     with file_lock(store.root / "recording-edit.lock"):
         segment = next_analysis(store) if model is not None else None
         if segment is not None:
@@ -281,6 +302,7 @@ def run_worker():
     parser.add_argument("--vad-min-span-ms", type=int, default=300)
     parser.add_argument("--vad-min-total-ms", type=int, default=300)
     parser.add_argument("--vad-padding-ms", type=int, default=250)
+    parser.add_argument("--defer-during-drain", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--once", action="store_true", help="Drain currently ready jobs and exit")
     args = parser.parse_args()
     if args.cpu_threads < 1 or any(not 0 <= value < float("inf") for value in (args.settle_seconds, args.queue_grace_seconds)):
@@ -317,7 +339,7 @@ def run_worker():
         model = load_model(args.model_dir, args.cpu_threads, args.device) if args.model_dir else None
         while True:
             try:
-                if work_once(store, args.settle_seconds, model, labeler, queue_grace=args.queue_grace_seconds, rules=rules, vad=vad):
+                if work_once(store, args.settle_seconds, model, labeler, queue_grace=args.queue_grace_seconds, rules=rules, vad=vad, defer_during_drain=args.defer_during_drain):
                     continue
             except RuntimeError:
                 if args.once:

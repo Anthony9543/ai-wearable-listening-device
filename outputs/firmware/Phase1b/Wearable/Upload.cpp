@@ -1,4 +1,5 @@
 #include "Upload.h"
+#include "CapturePolicy.h"
 
 #include <NetworkClient.h>
 #include <NetworkClientSecure.h>
@@ -186,7 +187,7 @@ bool receiptMatches(Client &client, JsonDocument &meta, size_t pcmBytes, bool *r
       for (const char *known : {"SEGMENT_CONFLICT", "FINAL_SEGMENT_CONFLICT", "UNSUPPORTED_FORMAT",
                                "PCM_LENGTH_MISMATCH", "INVALID_BOOKMARK", "CHECKSUM_MISMATCH",
                                "INVALID_METADATA", "UPLOAD_TOO_LARGE", "INVALID_ADPCM", "RECORDING_SEAL_CONFLICT"}) {
-        if (!strcmp(code, known)) terminalError = known;
+        if (!strcmp(code, known) && (strcmp(code, "INVALID_METADATA") || serverSupportsCaptureProtocol())) terminalError = known;
       }
     }
     if (traceBench) Serial.printf("Upload response: HTTP %d, code=%s\n", status, code);
@@ -266,7 +267,11 @@ bool validSecurityConfig() {
   return Config::serverHost[0] && Config::serverCertificate[0] && decodeKey(Config::certificateSha256, decoded);
 }
 
+static bool captureProtocolReady = false;
+bool serverSupportsCaptureProtocol() { return captureProtocolReady; }
+
 bool syncPinnedClock() {
+  captureProtocolReady = false;
   if (!dockPresent() || !Config::useTls) return false;
   IPAddress address;
   if (WiFi.status() == WL_CONNECTED) {
@@ -317,6 +322,13 @@ bool syncPinnedClock() {
     Serial.printf("Clock sync: invalid HTTP response or interrupted dock (status=%d).\n", status);
     return false;
   }
+  const unsigned offeredProtocol = response["protocol"] | 0U;
+  bool pcm = false, adpcm = false;
+  for (const char *codec : response["codecs"].as<JsonArray>()) {
+    pcm |= codec && !strcmp(codec, "pcm_s16le");
+    adpcm |= codec && !strcmp(codec, "ima_adpcm");
+  }
+  captureProtocolReady = CapturePolicy::acceptsProtocol(offeredProtocol, pcm, adpcm);
   const int64_t epoch = response["unix_time"] | int64_t{0};
   if (epoch < 1767225600 || epoch >= 4102444800) {
     Serial.println("Clock sync: missing or out-of-range unix_time.");
@@ -335,6 +347,7 @@ bool deviceControl(const char *path, JsonDocument &payload, JsonDocument &respon
   if (!dockPresent() || !Config::useTls || !Config::hmacKey[0]) return false;
   timeval now{};
   if (gettimeofday(&now, nullptr) != 0) return false;
+  if (serverSupportsCaptureProtocol() && !strcmp(path, "/v1/device/status")) payload["boot_ms"] = static_cast<uint64_t>(esp_timer_get_time() / 1000);
   payload["sent_at_ms"] = static_cast<uint64_t>(now.tv_sec) * 1000 + now.tv_usec / 1000;
   String body;
   serializeJson(payload, body);
@@ -382,6 +395,7 @@ const char *terminalUploadRejection() {
 namespace {
 PinnedClient drainClient;
 bool drainConnected = false;
+uint32_t drainLastUsed = 0;
 uint64_t drainBytes = 0;
 uint32_t drainStarted = 0;
 }
@@ -414,8 +428,12 @@ bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta
   if (!drainBytes) drainStarted = startedAt;
   bool reused = false;
   if (Config::useTls) {
-    reused = drainConnected && drainClient.connected();
-    if (!reused) {
+    if (drainConnected && CapturePolicy::idleUploadSocket(millis(), drainLastUsed)) closeUploadConnection();
+    const bool canRetry = drainConnected && drainClient.connected();
+    for (unsigned attempt = 0; attempt < (canRetry ? 2U : 1U); ++attempt) {
+    const bool reusing = drainConnected && drainClient.connected();
+    reused |= reusing;
+    if (!reusing) {
       closeUploadConnection();
       if (Config::tlsPinOnly) drainClient.setInsecure();
       else drainClient.setCACert(Config::serverCertificate);
@@ -432,8 +450,12 @@ bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta
       bool reuse = false;
       const int64_t transferStart = esp_timer_get_time();
       acknowledged = sendMultipart(drainClient, pcm, pcmBytes, sidecar, meta, pcmSent, &reuse);
+      drainLastUsed = millis();
       transferUs = esp_timer_get_time() - transferStart;
       if (!acknowledged || !reuse || !dockPresent()) closeUploadConnection();
+    }
+    if (acknowledged || !reusing || terminalError || !dockPresent() || fseek(pcm, 0, SEEK_SET) != 0) break;
+    pcmSent = 0;
     }
   } else {
     NetworkClient client;
@@ -451,7 +473,7 @@ bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta
   else if (!dockPresent()) snprintf(uploadError, sizeof uploadError, "DOCK_RELEASED");
   const uint32_t elapsed = max(millis() - startedAt, 1UL);
   const char *outcome = acknowledged ? "acknowledged" : (dockPresent() ? "failed" : "dock lost");
-  Serial.printf("Upload %s: %u/%u PCM bytes, %lu ms, %.1f KiB/s, reused=%s\n", outcome,
+  Serial.printf("Upload %s: %u/%u wire bytes, %lu ms, %.1f KiB/s, reused=%s\n", outcome,
                 static_cast<unsigned>(pcmSent), static_cast<unsigned>(pcmBytes),
                 static_cast<unsigned long>(elapsed), (1000.0 / 1024.0) * pcmSent / elapsed, reused ? "yes" : "no");
   if (traceBench && Config::useTls)

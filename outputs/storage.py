@@ -9,7 +9,8 @@ import sqlite3
 import time
 from datetime import datetime
 
-from protocol import Rejected, sha256
+from capture_time import captured_fields
+from protocol import Rejected, parse_metadata, sha256
 
 
 SCHEMA = """
@@ -37,6 +38,10 @@ CREATE TABLE IF NOT EXISTS segments (
     ingested_at REAL,
     PRIMARY KEY (device_id, recording_id, segment_seq),
     FOREIGN KEY (device_id, recording_id) REFERENCES recordings(device_id, recording_id)
+);
+CREATE TABLE IF NOT EXISTS boot_clock (
+    device_id TEXT NOT NULL, boot_id TEXT NOT NULL, offset_ms INTEGER NOT NULL,
+    rejected_offset_ms INTEGER, PRIMARY KEY(device_id,boot_id)
 );
 CREATE TABLE IF NOT EXISTS segment_speech (
     receipt_id TEXT PRIMARY KEY REFERENCES segments(receipt_id),
@@ -172,9 +177,17 @@ class Store:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(SCHEMA)
             connection.execute("BEGIN IMMEDIATE")
+            clock_migration = "recorded_start_wall" not in {
+                row["name"] for row in connection.execute("PRAGMA table_info(segments)")}
             for table, field, definition in (
                 ("segments", "ingested_at", "REAL"),
                 ("segments", "recording_end_seq", "INTEGER"),
+                ("segments", "boot_id", "TEXT"),
+                ("segments", "boot_ms", "INTEGER"),
+                ("segments", "recorded_start_wall", "REAL"),
+                ("segments", "time_source", "TEXT NOT NULL DEFAULT 'approximate'"),
+                ("segments", "time_offset_ms", "INTEGER"),
+                ("segments", "decoded_pcm_digest", "TEXT"),
                 ("recordings", "work_epoch", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if field not in {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}:
@@ -188,6 +201,18 @@ class Store:
                                 continue
                             connection.execute("UPDATE segments SET ingested_at=? WHERE receipt_id=?",
                                                (uploaded_at, row["receipt_id"]))
+
+            if clock_migration:
+                for row in connection.execute("SELECT receipt_id FROM segments").fetchall():
+                    try:
+                        meta = parse_metadata((self.segments / (row["receipt_id"] + ".json")).read_bytes())
+                    except (OSError, Rejected):
+                        continue
+                    captured = datetime.fromisoformat(meta.start_time).timestamp() if meta.time_confidence == "synced" else None
+                    wall, source, offset = captured_fields(connection, meta, captured)
+                    connection.execute("""UPDATE segments SET boot_id=?,boot_ms=?,recorded_start_wall=?,
+                        time_source=?,time_offset_ms=? WHERE receipt_id=?""",
+                        (meta.boot_id, meta.boot_ms, wall, source, offset, row["receipt_id"]))
 
     @contextmanager
     def connect(self):
@@ -203,7 +228,7 @@ class Store:
         recording = (metadata.device_id, metadata.recording_id)
         key = (*recording, metadata.segment_seq)
         receipt = stable_id(*key)
-        optional = {"settings_revision", "segment_seconds", "dropped_samples", "battery_mv", "speech_score", "recording_end_seq", "codec"}
+        optional = {"settings_revision", "segment_seconds", "dropped_samples", "battery_mv", "speech_score", "recording_end_seq", "codec", "boot_ms"}
         canonical = json.dumps(metadata.model_dump(exclude={key for key in optional if getattr(metadata, key) is None}),
                                sort_keys=True, separators=(",", ":"))
         metadata_digest = sha256(canonical.encode("ascii"))
@@ -261,10 +286,13 @@ class Store:
                          revision = revision + 1, changed_at = excluded.changed_at,
                          retry_after = 0, last_error = NULL""", (*recording, time.time())
                 )
+                wall, source, offset = captured_fields(connection, metadata, synced_at)
                 connection.execute(
                     """INSERT INTO segments(device_id, recording_id, segment_seq, receipt_id, pcm_digest,
-                       metadata_digest, pcm_bytes, complete, ingested_at, recording_end_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (*key, receipt, metadata.sha256, metadata_digest, len(audio), metadata.complete, time.time(), metadata.recording_end_seq)
+                       metadata_digest, pcm_bytes, complete, ingested_at, recording_end_seq,boot_id,boot_ms,recorded_start_wall,time_source,time_offset_ms,decoded_pcm_digest)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (*key, receipt, metadata.sha256, metadata_digest, len(audio), metadata.complete, time.time(), metadata.recording_end_seq,
+                     metadata.boot_id, metadata.boot_ms, wall, source, offset, sha256(audio))
                 )
         return {
             "status": "stored", "receipt_id": receipt, "device_id": metadata.device_id,

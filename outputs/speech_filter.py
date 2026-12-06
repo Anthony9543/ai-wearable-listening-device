@@ -94,4 +94,6 @@ def assemble(segments, analyses):
                 cursor = upper / 1000
         offset += duration
     return {"engine": "faster-whisper", "language": language,
-            "utterances": utterances, "speech_gaps": [g for g in gaps if g[1] - g[0] >= 3]}
+            "utterances": utterances,
+            "no_speech": bool(analyses) and all(row["vad_decision"] == "no_speech" for row in analyses),
+            "speech_gaps": [g for g in gaps if g[1] - g[0] >= 3]}

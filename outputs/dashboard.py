@@ -236,9 +236,22 @@ class DayIndex:
         bookmarks = [round(part["offset"]+mark/RATE,3)
                      for part in db.execute(sql,(row["device"],row["recording"]))
                      for mark in json.loads(part["marks"])]
+        state = recording_state(row)
+        speech = None
+        if state == "faster-whisper" and row["result_path"]:
+            result = sidecar(self.store.root / row["result_path"])
+            utterances = result.get("utterances")
+            if isinstance(utterances, list):
+                if any(any(c.isalnum() for c in span["text"]) for span in utterances):
+                    speech = "words"
+                elif result.get("no_speech"):
+                    speech = "no_speech"
+                else:
+                    speech = "no_words"
         return {"device_id":row["device"],"recording_id":row["recording"],"timestamp":row["started"],
+                "speech":speech,
                 "time_uncertain":not bool(row["trusted"]),"seconds":row["seconds"],
-                "bookmarks":bookmarks[:limit],"state":recording_state(row),
+                "bookmarks":bookmarks[:limit],"state":state,
                 "playable":bool(row["done_revision"]==row["revision"] and row["result_path"] and row["audio_pruned"] is None),
                 "tag":json.loads(row["annotation"] or "{}").get("tag",""),
                 "error":row["last_error"],"pruned":row["audio_pruned"] is not None}

@@ -320,3 +320,21 @@ On timeout, keep replacements stopped and investigate the listed address or lock
 
 Use `python outputs/after_dock_smoke.py` for the synthetic per-recording test. Use `python outputs/review_inbox_smoke.py` for the signed boundary, cross-recording and decision tests, and `python outputs/review_inbox_smoke.py --model qwen3.5-9b` for the local-model join and timing.
 
+
+### One-click PC rollout
+
+After Anthony approves deployment, run the tool from a separate checkout or Git archive of the merged deploy script. Fetch the desired main revision in the live repository before rehearsing. Pass the exact full target SHA. The tool verifies that the target is reachable from the live checkout's fetched `origin/main`.
+
+~~~powershell
+$python = 'D:/PCBackup/Recovery-Staging-2026-12-03/Wearable/.venv/Scripts/python.exe'
+& $python -B work/deploy_wearable.py --target <full-sha> --dry-run
+& $python -B work/deploy_wearable.py --target <full-sha>
+~~~
+
+Run the second command only after a clean dry run. The dry run performs the live read-only health and Git checks and rehearses the target migration on disposable SQLite backups and sidecar copies. Its log lives under the backup root. The script defaults to the live repository and `work/wearable-data` described in the project handoff. It uses `work/.venv/Scripts/python.exe` when present and otherwise uses the confirmed Intake task's interpreter. Use `--live-repo`, `--backup-root`, or `--config` to override the local setup. The optional JSON config accepts `live_repo`, `backup_root`, `data_dir`, `python`, `tasks` (in startup order), `collision_allowlist`, `timeout`, and `settle_seconds`.
+
+The script stops After-Dock Review, Worker, Dashboard, then Intake. It restarts in reverse order with existing task actions and waits 60 seconds by default before checking health and launcher/child pairs. Each run writes `deploy.log` in a timestamped backup directory. A real deployment writes a verified DB backup and SHA-256 manifest under `databases/`. Local tracked edits are backed up and stashed. Review the patch paths and stash SHA in the log before deciding whether to reapply them later. A colliding untracked file can be set aside when allowlisted (the default includes `AGENTS.md`) or byte-identical to the target. Other collisions abort the run.
+
+If the target starts and then fails verification, rollback stops the tasks, restores the previous checkout and the verified post-stop database snapshots, restores moved untracked files, and checks the previous services. Restoring the snapshots can discard rows created after the target started. The tracked stash remains available. Treat any rollback failure as requiring manual recovery from the reported backup directory. If the deploy is interrupted outside normal error handling, verify the task states and database backups before removing an orphaned `deploy.lock` or starting another run.
+
+Run `python -B work/deploy_wearable_smoke.py` for the disposable Git, WAL SQLite, task-pair, and rollback tests.

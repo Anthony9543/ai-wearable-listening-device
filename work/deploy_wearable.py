@@ -1,0 +1,652 @@
+"""Deploy the Windows wearable PC services from a separate checkout."""
+import argparse
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+import zipfile
+
+
+LIVE_REPO = r"D:\Documents\Codex\2026-11-24\project-ai-wearable-listening-device-pc"
+BACKUP_ROOT = "D:/wearable-deploy-backup"
+DATABASES = ("intake.sqlite3", "dashboard-days.sqlite3", "after-dock.sqlite3")
+TASKS = (
+    "Wearable Recovery Intake",
+    "Wearable Recovery Dashboard",
+    "Wearable Recovery Worker",
+    "Wearable After-Dock Review",
+)
+MIGRATION = """
+from contextlib import closing
+from pathlib import Path
+import sqlite3, sys
+from storage import Store
+from dashboard import DayIndex
+from review_inbox import inbox_db
+from after_dock import SCHEMA
+
+root = Path(sys.argv[1])
+DayIndex(Store(root))
+with inbox_db(root) as db:
+    db.execute(SCHEMA)
+"""
+
+
+class DeployError(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
+def digest(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def file_digest(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def timestamp():
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+@dataclass(frozen=True)
+class Config:
+    live_repo: Path = Path(LIVE_REPO)
+    backup_root: Path = Path(BACKUP_ROOT)
+    data_dir: Path = Path("work/wearable-data")
+    python: Path = Path("work/.venv/Scripts/python.exe")
+    tasks: tuple = TASKS
+    collision_allowlist: tuple = ("AGENTS.md",)
+    timeout: int = 120
+    settle_seconds: int = 60
+
+    def __post_init__(self):
+        for field in ("live_repo", "backup_root"):
+            object.__setattr__(self, field, getattr(self, field).resolve())
+        for field in ("data_dir", "python"):
+            object.__setattr__(self, field, (self.live_repo / getattr(self, field)).resolve())
+        if self.backup_root.is_relative_to(self.live_repo) or self.live_repo.is_relative_to(self.backup_root):
+            raise DeployError("Backup root must be separate from the live repository")
+        private = (self.live_repo / "work/wearable-private").resolve()
+        if any(path.is_relative_to(private) for path in (self.data_dir, self.python, self.backup_root)):
+            raise DeployError("Paths inside wearable-private are forbidden")
+        if len(self.tasks) != 4 or len(set(self.tasks)) != 4 or not all(
+            isinstance(name, str) and re.fullmatch(r"[\w .-]+", name) for name in self.tasks
+        ):
+            raise DeployError("Configure four distinct task names in startup order")
+        if (not isinstance(self.timeout, int) or not isinstance(self.settle_seconds, int)
+                or self.settle_seconds < 0 or self.timeout < self.settle_seconds + 10):
+            raise DeployError("Health timeout must exceed the settle interval by at least 10 seconds")
+
+
+class Reporter:
+    def __init__(self, path):
+        self.path = path
+
+    def __call__(self, line):
+        entry = f"{now()} {line}"
+        with self.path.open("a", encoding="utf-8") as handle:
+            print(entry, file=handle)
+        print(entry, flush=True)
+
+
+def run(args, label, cwd=None, ok=(0,), timeout=120):
+    try:
+        result = subprocess.run(args, cwd=cwd, capture_output=True, timeout=timeout,
+                                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    except (OSError, subprocess.TimeoutExpired):
+        raise DeployError(f"{label} could not run or timed out") from None
+    if result.returncode not in ok:
+        raise DeployError(f"{label} failed (exit {result.returncode})")
+    return result
+
+
+class Git:
+    def __init__(self, root):
+        self.root = root
+
+    def call(self, *args, label=None, ok=(0,)):
+        return run(["git", "-c", "safe.directory=*", "-C", str(self.root), *args],
+                   label or f"Git {args[0]}", ok=ok)
+
+    def text(self, *args):
+        return self.call(*args).stdout.decode("utf-8").strip()
+
+    def paths(self, *args):
+        return self.call(*args).stdout.decode("utf-8").split("\0")[:-1]
+
+    def sha(self):
+        return self.text("rev-parse", "HEAD")
+
+    def previous(self):
+        ref = self.call("symbolic-ref", "-q", "HEAD", ok=(0, 1)).stdout.decode().strip()
+        sha = self.sha()
+        self.call("cat-file", "-e", f"{sha}^{{commit}}", label="Verify rollback commit")
+        if ref and not ref.startswith("refs/heads/"):
+            raise DeployError("Previous HEAD is not a local branch or detached commit")
+        if ref and self.text("rev-parse", ref) != sha:
+            raise DeployError("Previous branch changed during preflight")
+        return ref, sha
+
+    def target(self, sha):
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+            raise DeployError("Target must be a full Git SHA")
+        sha = sha.lower()
+        if self.text("cat-file", "-t", sha) != "commit":
+            raise DeployError("Target is not a commit")
+        self.call("merge-base", "--is-ancestor", sha, "refs/remotes/origin/main",
+                  label="Verify target is reachable from fetched origin/main")
+        return sha
+
+    def require_manifest(self, sha):
+        return self.call("cat-file", "-e", f"{sha}:outputs/dashboard-ui/manifest.webmanifest",
+                         ok=(0, 128)).returncode == 0
+
+    def checkout(self, sha, ref=""):
+        if ref and self.text("rev-parse", ref) != sha:
+            raise DeployError("Rollback branch no longer has the recorded SHA")
+        args = [ref.removeprefix("refs/heads/")] if ref else ["--detach", sha]
+        self.call("checkout", "--no-overwrite-ignore", *args)
+        if self.sha() != sha:
+            raise DeployError("Checkout HEAD verification failed")
+
+    def archive(self, sha, directory):
+        archive = directory / "target.zip"
+        self.call("archive", "--format=zip", f"--output={archive}", sha)
+        source = directory / "source"
+        with zipfile.ZipFile(archive) as data:
+            data.extractall(source)
+        return source
+
+
+def safe_local(root, name):
+    if not name or name.startswith("-") or "\\" in name:
+        raise DeployError("Unsafe repository path")
+    resolved = (root / name).resolve()
+    basename = resolved.name.casefold()
+    sensitive = (resolved.suffix.casefold() in {".pem", ".key", ".p12", ".pfx", ".npy", ".wav", ".pcm"}
+                 or basename in {"config.h", "hmac-keys.json"}
+                 or any(word in basename for word in ("voiceprint", "token", "credential")))
+    if (sensitive or not resolved.is_relative_to(root) or resolved == root
+            or any(part in ("..", ".git") for part in Path(name).parts)
+            or name.casefold().startswith("work/") or (root / name).is_symlink()):
+        raise DeployError("Local edit touches a protected or unsafe path")
+    return root / name
+
+
+def tracked_edits(git):
+    flags = ("--name-only", "--no-renames", "-z", "--")
+    return sorted(set(git.paths("diff", *flags)) | set(git.paths("diff", "--cached", *flags)))
+
+
+def pending_files(git, target, allowlist):
+    tracked = tracked_edits(git)
+    for name in tracked:
+        path = safe_local(git.root, name)
+        if path.exists() and not path.is_file():
+            raise DeployError("Tracked edit must be a regular file or deletion")
+    local = {}
+    incoming = git.paths("ls-tree", "-rz", "--name-only", target)
+    by_name = {name.casefold(): name for name in incoming}
+    incoming_dirs = {parent.as_posix().casefold() for name in incoming
+                     for parent in Path(name).parents if parent != Path(".")}
+    for name in git.paths("ls-files", "--others", "--exclude-standard", "-z"):
+        key = name.casefold()
+        target_name = by_name.get(key)
+        if not target_name:
+            if key in incoming_dirs or any(parent.as_posix().casefold() in by_name
+                                           for parent in Path(key).parents):
+                raise DeployError("Unrecognized file/directory checkout collision")
+            continue
+        path = safe_local(git.root, name)
+        if not path.is_file():
+            raise DeployError("Untracked checkout collision is not a regular file")
+        if name not in allowlist:
+            blob = git.call("show", f"{target}:{target_name}").stdout
+            if path.read_bytes() != blob:
+                raise DeployError("Unrecognized untracked checkout collision")
+        local[name] = path
+    return tracked, local
+
+
+def preserve(git, files, backup, moved, report):
+    tracked, collisions = files
+    if tracked:
+        patch = backup / "tracked-edits.patch"
+        patch.write_bytes(git.call("diff", "--binary", "HEAD", "--", *tracked).stdout)
+        for name, options in (("tracked-index.patch", ("--cached",)), ("tracked-worktree.patch", ())):
+            (backup / name).write_bytes(git.call("diff", "--binary", *options, "--", *tracked).stdout)
+        for name in tracked:
+            path = safe_local(git.root, name)
+            if path.is_file():
+                dest = backup / "tracked" / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dest)
+        git.call("stash", "push", "-m", f"Wearable deploy {backup.name}", "--", *tracked)
+        stash = git.text("rev-parse", "refs/stash")
+        report(f"Stash refs/stash ({stash}); patch {patch}")
+        if tracked_edits(git):
+            raise DeployError("Tracked changes remain after stash")
+    for name, source in collisions.items():
+        target = backup / "untracked" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Copy and validate before unlinking, including when the backup is on another volume.
+        shutil.copy2(source, target)
+        if file_digest(source) != file_digest(target):
+            raise DeployError("Preserved untracked file did not verify")
+        source.unlink()
+        moved.append((source, target))
+
+
+def verify_db(db):
+    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise DeployError("SQLite integrity check failed")
+    tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'")
+    return {name: db.execute('SELECT count(*) FROM "' + name.replace('"', '""') + '"').fetchone()[0]
+            for (name,) in tables.fetchall()}
+
+
+def open_readonly(path):
+    if not path.is_file() or path.is_symlink():
+        raise DeployError("Expected regular database file is missing")
+    return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10))
+
+
+def snapshot(source, destination):
+    destination.mkdir()
+    manifest = {}
+    for name in DATABASES:
+        target = destination / name
+        with open_readonly(source / name) as live, closing(sqlite3.connect(target)) as copy:
+            live.execute("BEGIN")
+            counts = verify_db(live)
+            deadline = time.monotonic() + 60
+
+            def within_deadline(status, remaining, total):
+                if remaining and time.monotonic() > deadline:
+                    raise DeployError(f"SQLite backup timed out for {name}")
+
+            live.backup(copy, pages=256, progress=within_deadline)
+            if verify_db(copy) != counts:
+                raise DeployError(f"SQLite backup row counts differ for {name}")
+        manifest[name] = {"rows": counts, "sha256": file_digest(target), "bytes": target.stat().st_size}
+    return manifest
+
+
+def verify_snapshot(folder, manifest):
+    for name in DATABASES:
+        path = folder / name
+        if file_digest(path) != manifest[name]["sha256"]:
+            raise DeployError(f"Backup digest differs for {name}")
+        with open_readonly(path) as db:
+            if verify_db(db) != manifest[name]["rows"]:
+                raise DeployError(f"Backup rows differ for {name}")
+
+
+def restore_snapshot(folder, manifest, destination):
+    verify_snapshot(folder, manifest)
+    with tempfile.TemporaryDirectory(prefix="wearable-restore-", dir=destination) as temp:
+        staged = Path(temp)
+        for name in DATABASES:
+            shutil.copy2(folder / name, staged / name)
+        verify_snapshot(staged, manifest)
+        for name in DATABASES:
+            for suffix in ("-wal", "-shm"):
+                (destination / (name + suffix)).unlink(missing_ok=True)
+            (staged / name).replace(destination / name)
+
+
+def rehearse(cfg, git, target, python, temp, report):
+    start = time.monotonic()
+    source = git.archive(target, temp)
+    data = temp / "data"
+    before = snapshot(cfg.data_dir, data)
+    verify_snapshot(data, before)
+    sidecars = data / "segments"
+    sidecars.mkdir()
+    segment_dir = cfg.data_dir / "segments"
+    if not segment_dir.resolve().is_relative_to(cfg.data_dir):
+        raise DeployError("Sidecar directory resolves outside the data directory")
+    for path in segment_dir.glob("*.json"):
+        if path.is_file() and not path.is_symlink():
+            shutil.copy2(path, sidecars / path.name)
+    run([str(python), "-B", "-c", MIGRATION, str(data)], "Target migration rehearsal",
+        cwd=source / "outputs", timeout=cfg.timeout)
+    for name in DATABASES:
+        with open_readonly(data / name) as db:
+            after = verify_db(db)
+        counts = before[name]["rows"]
+        # DayIndex explicitly removes the obsolete derived identity table.
+        if name == "dashboard-days.sqlite3":
+            counts = {table: size for table, size in counts.items() if table != "identity"}
+        if any(after.get(table) != count for table, count in counts.items()):
+            raise DeployError(f"Migration changed existing table counts for {name}")
+    report(f"Migration rehearsal passed for three databases ({time.monotonic()-start:.2f}s)")
+
+
+class WindowsServices:
+    INVENTORY = """
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$names = @(%s)
+$tasks = @(foreach($name in $names) {
+  $task = Get-ScheduledTask -TaskName $name -ErrorAction Stop
+  if (@($task).Count -ne 1 -or @($task.Actions).Count -ne 1) { throw 'Ambiguous task' }
+  $action = $task.Actions[0]
+  [pscustomobject]@{ name=$name; state=[string]$task.State; exe=$action.Execute
+                    arguments=$action.Arguments; directory=$action.WorkingDirectory }
+})
+$procs = @(Get-CimInstance Win32_Process -ErrorAction Stop |
+  Where-Object { $_.Name -match '^pythonw?\\.exe$' } |
+  ForEach-Object { [pscustomobject]@{ pid=$_.ProcessId; parent=$_.ParentProcessId
+      exe=$_.Name; cmd=$_.CommandLine; bytes=$_.WorkingSetSize
+      born=$_.CreationDate.ToString('o'); path=$_.ExecutablePath } })
+@{ tasks=$tasks; procs=$procs } | ConvertTo-Json -Compress -Depth 5
+"""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.actions = None
+        self.commands = None
+
+    @staticmethod
+    def ps(script, label):
+        out = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                   "$ErrorActionPreference='Stop'\n" + script], label, timeout=30).stdout
+        return out.decode("utf-8-sig")
+
+    def inventory(self):
+        names = ",".join(f"'{name}'" for name in self.cfg.tasks)
+        return json.loads(self.ps(self.INVENTORY % names, "Task and process inventory"))
+
+    @staticmethod
+    def matches(inventory, task):
+        # The two venv processes can have different executable paths. The full
+        # raw command line must match each other, and the launcher must match
+        # the scheduled executable and exact scheduled argument string.
+        args = (task["arguments"] or "").strip()
+        expected_exe = str(PureWindowsPath(task["exe"])).casefold()
+        commands = set()
+        for process in inventory["procs"]:
+            raw = process["cmd"]
+            if not raw or not process["path"]:
+                continue
+            if str(PureWindowsPath(process["path"])).casefold() != expected_exe:
+                continue
+            match = re.fullmatch(r'\s*(?:"([^"]+)"|(\S+))(?:\s+(.*))?', raw)
+            if match and (match[3] or "").strip() == args:
+                commands.add(raw)
+        return [process for process in inventory["procs"] if process["cmd"] in commands]
+
+    def capture(self):
+        inventory = self.inventory()
+        self.actions = {task["name"]: task for task in inventory["tasks"]}
+        if set(self.actions) != set(self.cfg.tasks):
+            raise DeployError("Scheduled task names differ from configuration")
+        for task in self.actions.values():
+            args = task["arguments"] or ""
+            directory = task["directory"]
+            data = re.search(r'(?:^|\s)--data-dir\s+(?:"([^"]+)"|(\S+))(?:\s|$)', args)
+            forbidden = ("--hermes-task-adapter", "--hermes-task-token-file", "hermes_review.py", "link_hermes.py")
+            if (not directory or not Path(directory).resolve().is_relative_to(self.cfg.live_repo)
+                    or not data or any(option in args.casefold() for option in forbidden)):
+                raise DeployError("Task action is outside the expected wearable configuration")
+            task_data = Path(directory) / (data[1] or data[2])
+            if task_data.resolve() != self.cfg.data_dir:
+                raise DeployError(f"Task data directory differs from backup source: {task['name']}")
+        self.commands = {task["name"]: {p["cmd"] for p in self.matches(inventory, task)}
+                         for task in inventory["tasks"]}
+
+    def python(self):
+        if self.cfg.python.is_file():
+            return self.cfg.python
+        # This restored PC keeps the shared venv outside the checkout.
+        return Path(self.actions[self.cfg.tasks[0]]["exe"]).with_name("python.exe")
+
+    def verify(self):
+        inventory = self.inventory()
+        reports = []
+        for task in inventory["tasks"]:
+            name = task["name"]
+            old = self.actions[name]
+            if any(old[key] != task[key] for key in ("exe", "arguments", "directory")):
+                raise DeployError(f"Task action changed: {name}")
+            if task["state"] != "Running":
+                raise DeployError(f"Task is not Running: {name}")
+            processes = self.matches(inventory, task)
+            pids = {p["pid"] for p in processes}
+            children = [p for p in processes if p["parent"] in pids]
+            if len(processes) != 2 or len(children) != 1:
+                raise DeployError(f"Expected one launcher/child pair: {name}")
+            child = children[0]
+            parent = next(p for p in processes if p["pid"] == child["parent"])
+            if child["cmd"] != parent["cmd"]:
+                raise DeployError(f"Launcher/child command lines differ: {name}")
+            signature = digest(child["cmd"].encode())
+            reports.append(f"{name}: Running; {parent['exe']} {parent['pid']} -> "
+                           f"{child['exe']} {child['pid']}; child {child['bytes']/2**20:.1f} MiB; "
+                           f"command sha256 {signature}")
+        return reports
+
+    def change(self, action, names):
+        for name in names:
+            self.ps(f"{action}-ScheduledTask -TaskName '{name}' -ErrorAction Stop",
+                    f"{action} {name}")
+
+    def stop(self):
+        inventory = self.inventory()
+        for task in inventory["tasks"]:
+            self.commands[task["name"]].update(p["cmd"] for p in self.matches(inventory, task))
+        self.change("Stop", reversed(self.cfg.tasks))
+        commands = set().union(*self.commands.values())
+        for attempt in range(20):
+            inventory = self.inventory()
+            leftovers = [p for p in inventory["procs"] if p["cmd"] in commands]
+            running = any(task["state"] == "Running" for task in inventory["tasks"])
+            if not leftovers and not running:
+                return
+            if attempt == 9 and not running:
+                for p in leftovers:
+                    sha = digest(p["cmd"].encode())
+                    # Recheck PID, creation time and command hash in the same
+                    # invocation before ending an exact leftover.
+                    self.ps(f"""
+$x=Get-CimInstance Win32_Process -Filter 'ProcessId={int(p["pid"])}'
+if ($x -and $x.CommandLine -and $x.CreationDate.ToString('o') -eq '{p["born"]}') {{
+  $h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash(
+    [Text.Encoding]::UTF8.GetBytes($x.CommandLine))).Replace('-','').ToLowerInvariant()
+  if($h -eq '{sha}') {{ Stop-Process -Id {int(p["pid"])} -ErrorAction Stop }}
+}}""", "Stop verified leftover")
+            time.sleep(0.5)
+        raise DeployError("Wearable tasks or exact service processes did not stop")
+
+    def start(self):
+        for task in self.inventory()["tasks"]:
+            old = self.actions[task["name"]]
+            if any(old[key] != task[key] for key in ("exe", "arguments", "directory")):
+                raise DeployError(f"Task action changed: {task['name']}")
+        self.change("Start", self.cfg.tasks)
+
+
+def http_health(require_manifest):
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    paths = ("/", "/manifest.webmanifest", "/app.js", "/api/status")
+    reports = []
+    for path in paths:
+        if path == "/manifest.webmanifest" and not require_manifest:
+            reports.append(f"{path}: unavailable on this checkout")
+            continue
+        try:
+            with opener.open(f"http://127.0.0.1:8766{path}", timeout=4) as response:
+                if response.status != 200:
+                    raise ValueError
+                if path in ("/manifest.webmanifest", "/api/status"):
+                    body = json.loads(response.read(1024 * 1024))
+                    if not isinstance(body, dict) or path == "/api/status" and body.get("intake_up") is not True:
+                        raise ValueError
+        except (OSError, ValueError):
+            raise DeployError(f"HTTP health check failed: {path}") from None
+        reports.append(f"{path}: 200")
+    return reports
+
+
+def wait_health(cfg, services, health, manifest, report, *, settle=False):
+    start = time.monotonic()
+    end = start + cfg.timeout
+    if settle:
+        while time.monotonic() - start < cfg.settle_seconds:
+            time.sleep(1)
+    while True:
+        try:
+            lines = services.verify() + health(manifest)
+        except DeployError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(1)
+        else:
+            for line in lines:
+                report(line)
+            return
+
+
+def deploy(cfg, target, dry_run, services, health=http_health, rehearsal=rehearse):
+    cfg.backup_root.mkdir(parents=True, exist_ok=True)
+    backup = cfg.backup_root / timestamp()
+    backup.mkdir()
+    report = Reporter(backup / "deploy.log")
+    report(f"Backup directory {backup}")
+    phase = "preflight"
+    previous = None
+    stopped = False
+    started_target = False
+    manifest = None
+    moved = []
+    folder = backup / "databases"
+    lock = cfg.backup_root / "deploy.lock"
+    acquired = False
+    try:
+        with lock.open("x"):
+            acquired = True
+        git = Git(cfg.live_repo)
+        previous = git.previous()
+        target = git.target(target)
+        report(f"Previous {previous[1]} ({previous[0] or 'detached'}); target {target}")
+        if target == previous[1]:
+            raise DeployError("Target already deployed")
+        previous_manifest = git.require_manifest(previous[1])
+        if not git.require_manifest(target):
+            raise DeployError("Target lacks the required dashboard manifest")
+        services.capture()
+        wait_health(cfg, services, health, previous_manifest, report)
+        python = services.python()
+        if not python.is_file():
+            raise DeployError("Wearable Python executable is missing")
+        pending_files(git, target, cfg.collision_allowlist)
+
+        phase = "rehearsal"
+        with tempfile.TemporaryDirectory(prefix="wearable-rehearsal-") as directory:
+            rehearsal(cfg, git, target, python, Path(directory), report)
+        if dry_run:
+            report("DRY RUN PASS: stop tasks, verify backup, preserve local edits, detach target, start and verify")
+            return True
+
+        phase = "stop"
+        stopped = True
+        services.stop()
+        phase = "post-stop backup"
+        copied = snapshot(cfg.data_dir, folder)
+        verify_snapshot(folder, copied)
+        (folder / "sha256-manifest.json").write_text(json.dumps(copied, indent=2), encoding="utf-8")
+        manifest = copied
+        for name, entry in manifest.items():
+            report(f"{folder / name}: integrity ok; {entry['bytes']} bytes; rows {entry['rows']}")
+        phase = "preserve local edits"
+        if git.previous() != previous:
+            raise DeployError("Live HEAD changed during rehearsal")
+        preserve(git, pending_files(git, target, cfg.collision_allowlist), backup, moved, report)
+        phase = "checkout"
+        git.checkout(target)
+        phase = "startup"
+        started_target = True
+        services.start()
+        phase = "health verification"
+        wait_health(cfg, services, health, True, report, settle=True)
+        report(f"SUCCESS: live HEAD {git.sha()}; rollback not needed")
+        return True
+    except (Exception, KeyboardInterrupt) as error:
+        reason = str(error) if isinstance(error, DeployError) else type(error).__name__
+        report(f"FAILED during {phase}: {reason}")
+        if stopped:
+            try:
+                services.stop()
+                if git.previous() != previous:
+                    git.checkout(previous[1], previous[0])
+                if manifest is not None:
+                    if started_target:
+                        report("Rollback restores the post-stop databases; rows written after restart can be lost")
+                    restore_snapshot(folder, manifest, cfg.data_dir)
+                for source, preserved in reversed(moved):
+                    if source.exists():
+                        raise DeployError("Rollback cannot overwrite an existing preserved-file destination")
+                    shutil.copy2(preserved, source)
+                services.start()
+                wait_health(cfg, services, health, previous_manifest, report)
+                report(f"ROLLED BACK: live HEAD {git.sha()}; tracked stash retained")
+            except (Exception, KeyboardInterrupt) as rollback_error:
+                reason = str(rollback_error) if isinstance(rollback_error, DeployError) else type(rollback_error).__name__
+                report(f"ROLLBACK FAILED: {reason}; backup retained at {backup}")
+        return False
+    finally:
+        if acquired:
+            lock.unlink(missing_ok=True)
+
+
+def cli():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live-repo", type=Path)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--backup-root", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--config", type=Path, help="JSON overrides for the local deployment configuration")
+    args = parser.parse_args()
+    try:
+        data = json.loads(args.config.read_text(encoding="utf-8")) if args.config else {}
+        for key in ("live_repo", "backup_root"):
+            if getattr(args, key) is not None:
+                data[key] = getattr(args, key)
+        for key in ("live_repo", "backup_root", "data_dir", "python"):
+            if key in data:
+                data[key] = Path(data[key])
+        cfg = Config(**data)
+        if os.name != "nt":
+            raise DeployError("Deployment requires Windows")
+        if Path(__file__).resolve().is_relative_to(cfg.live_repo):
+            raise DeployError("Run the deploy script from a separate checkout or archive")
+        return 0 if deploy(cfg, args.target, args.dry_run, WindowsServices(cfg)) else 1
+    except (Exception, KeyboardInterrupt) as error:
+        reason = str(error) if isinstance(error, DeployError) else type(error).__name__
+        print(f"Deployment setup failed: {reason}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

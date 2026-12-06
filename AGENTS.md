@@ -37,6 +37,7 @@ The following commands have no Windows-only module requirement. The codec smoke 
 python -B outputs/codec_smoke.py $pcm $adpcm
 python -B outputs/speech_filter_test.py
 node outputs/hermes_inbox_smoke.mjs
+python -B work/deploy_wearable_smoke.py
 ```
 
 ## Never

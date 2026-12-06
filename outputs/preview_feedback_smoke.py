@@ -58,6 +58,8 @@ def check(root):
         assert blocked.status_code==409
         assert client.get(prefix+"/preview/transcript").json()["provisional"]
         assert not client.get(f"/api/moments/{DEVICE}").json()["items"]
+        personal = client.get(f"/api/search/{DEVICE}", params={"mine": True}).json()["matches"]
+        assert all(span["recording_id"] != "preview" for span in personal)
         path=prefix+"/fixture/speaker-feedback"
         assert client.put(path,headers=HEADERS,json=mark).status_code==200
         def feedback():

@@ -818,8 +818,9 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
         with store.connect() as db:
             rows = db.execute("""SELECT r.*,a.payload FROM recordings r
                 LEFT JOIN recording_annotations a USING(device_id,recording_id)
-                WHERE r.device_id=? AND NOT EXISTS(SELECT 1 FROM deleted_recordings d
-                WHERE d.device_id=r.device_id AND d.recording_id=r.recording_id) ORDER BY changed_at DESC""", (device,))
+                WHERE r.device_id=? AND (NOT ? OR r.result_engine='faster-whisper')
+                AND NOT EXISTS(SELECT 1 FROM deleted_recordings d
+                WHERE d.device_id=r.device_id AND d.recording_id=r.recording_id) ORDER BY changed_at DESC""", (device,mine))
             for row in rows:
                 note = json.loads(row["payload"] or "{}")
                 spans = transcript(store, row, note.get("speakers", {}), note.get("anthony_passages", ()), note.get("not_anthony_passages", ()))

@@ -90,6 +90,7 @@ def run(root,dest,webkit=False):
                 page.locator('[data-transcript="synthetic-recording-0"]').click()
                 dialog.get_by_text("Speech preview, full transcript pending").wait_for()
                 assert dialog.get_by_role("button",name="Not me",exact=True).count()==0
+                assert dialog.get_by_role("checkbox",name="Moments I said").count()==0
                 assert not errors,errors
                 page.close()
                 print("PASS viewport",suffix,flush=True)

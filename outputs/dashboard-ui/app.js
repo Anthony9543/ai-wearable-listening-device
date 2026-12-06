@@ -488,7 +488,7 @@ async function openTranscript(recording, offset=0, play=false, citation=null, de
       (gap.first_missing_seq===gap.last_missing_seq?'':'–'+escape(gap.last_missing_seq))+'</li>').join('')+'</ul></div>':'')+
     (rec?.playable?'<audio controls preload="metadata" src="'+escape(keyPath(device,recording)+'/audio'+query)+'" aria-label="Transcript audio"></audio>':'<p class="empty">Audio unavailable. You can still read any saved transcript.</p>')+
     (markButtons?'<div class="transcript-marks"><h3>Jump to bookmark</h3><div class="marks">'+markButtons+'</div></div>':'')+
-    (spans.some(span=>span.is_anthony!==undefined)?'<label class="speaker-filter"><input type="checkbox" id="transcript-mine"> Moments I said</label><p class="empty" id="no-mine" hidden>No moments labeled Anthony in this recording.</p>':'')+
+    (!provisional&&spans.some(span=>span.is_anthony!==undefined)?'<label class="speaker-filter"><input type="checkbox" id="transcript-mine"> Moments I said</label><p class="empty" id="no-mine" hidden>No moments labeled Anthony in this recording.</p>':'')+
     '<div class="transcript-lines">'+(lines||'<p class="empty">There is no saved transcript for this recording yet.</p>')+'</div>'+
     '<details class="transcript-edit"><summary>Edit speaker labels and tag</summary><form id="annotation-form"><div class="review-row"><label>Tag <select name="tag">'+['','Car','Class','Music'].map(tag=>'<option '+(tag===annotation.tag?'selected ':'')+'value="'+tag+'">'+(tag||'None')+'</option>').join('')+'</select></label></div>'+
     speakers.map((id,i)=>'<div class="review-row"><label>'+escape(id)+' <input name="speaker-'+i+'" maxlength="80" required value="'+escape(annotation.speakers[id]||id)+'"></label></div>').join('')+

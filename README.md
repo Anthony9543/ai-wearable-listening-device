@@ -2,6 +2,10 @@
 
 The XIAO ESP32-S3 Sense records to microSD. The Windows intake verifies segments, commits the audio and metadata locally, and then acknowledges the upload. A separate worker stitches, transcribes, and optionally labels speakers. The loopback dashboard shows device status, recordings, and transcripts.
 
+## Development
+
+Start with the [development workflow](DEVELOPMENT.md) for project status and agent handoffs.
+
 ## Layout
 
 - [PC services and setup](outputs/README.md) covers the intake, wire contract, worker, dashboard, and offline speaker labeling.

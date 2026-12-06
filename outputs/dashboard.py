@@ -372,7 +372,7 @@ class DayIndex:
             except (sqlite3.Error, ValueError):
                 pass
         return {"day":day.isoformat(),"start":lower,"end":upper,"blocks":blocks,"totals":totals,
-                "summary":{"people":sorted(people),"topics":[word for word,_ in topics.most_common(6)],
+                "summary":{"people":sorted(people),"topics":[w for w,_ in sorted(topics.items(), key=lambda x:(-x[1],x[0]))[:6]],
                            "reviews":reviews}}
 
 

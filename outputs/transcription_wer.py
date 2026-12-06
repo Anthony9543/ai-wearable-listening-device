@@ -33,8 +33,9 @@ def score(reference, hypothesis):
                 ))
         previous = row
     errors, substitutions, deletions, insertions = previous[-1]
+    hits = len(reference) - substitutions - deletions
     return {"wer": errors / len(reference), "reference_words": len(reference), "hypothesis_words": len(hypothesis),
-            "substitutions": substitutions, "deletions": deletions, "insertions": insertions}
+            "substitutions": substitutions, "deletions": deletions, "insertions": insertions, "hits": hits}
 
 
 def main():

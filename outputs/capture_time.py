@@ -9,7 +9,16 @@ IDENTITY = re.compile(r"^(?:mic|sim)-[0-9a-f]{12}-([0-9a-f]{16})-([0-9]{1,20})$"
 def mark_collision(db, device, boot):
     db.execute("""INSERT INTO boot_observations(device_id,boot_id,collision) VALUES (?,?,1)
         ON CONFLICT(device_id,boot_id) DO UPDATE SET collision=1""", (device, boot))
+    reset_collided_clock(db, device, boot)
     LOG.warning("Wearable boot identifier reused or its monotonic clock moved backwards")
+
+
+def reset_collided_clock(db, device, boot):
+    db.execute("""UPDATE segments SET
+        recorded_start_wall=COALESCE(synced_wall,CASE WHEN time_source='synced' THEN recorded_start_wall END),
+        time_offset_ms=NULL,
+        time_source=CASE WHEN synced_wall IS NOT NULL OR time_source='synced' THEN 'synced' ELSE 'approximate' END
+        WHERE device_id=? AND boot_id=?""", (device, boot))
 
 
 def has_collision(db, device, boot):
@@ -48,7 +57,7 @@ def observe_offset(db, device, boot, offset):
 def captured_fields(db, meta, captured):
     if meta.boot_ms is not None:
         if has_collision(db, meta.device_id, meta.boot_id):
-            return None, "approximate", None
+            return captured, "synced" if captured is not None else "approximate", None
         match = IDENTITY.fullmatch(meta.recording_id)
         if match:
             # Compare capture coordinates, rather than the speech-first arrival order.
@@ -61,7 +70,7 @@ def captured_fields(db, meta, captured):
                             counter,meta.segment_seq,meta.boot_ms)).fetchone()
             if inconsistent:
                 mark_collision(db, meta.device_id, meta.boot_id)
-                return None, "approximate", None
+                return captured, "synced" if captured is not None else "approximate", None
     measured = round(captured * 1000) - meta.boot_ms if captured is not None and meta.boot_ms is not None else None
     offset = None
     if meta.boot_ms is not None:

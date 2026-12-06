@@ -136,7 +136,7 @@ function recordings() {
     const speechLabel = {words:'Words transcribed',no_speech:'No speech detected',no_words:'No words transcribed'}[rec.speech];
     const label = rec.upload_expected > rec.upload_received && rec.state==='queued' ? 'Uploading '+rec.upload_received+'/'+rec.upload_expected : {'faster-whisper':rec.partial?'Partial transcript':'Transcribed','speech-preview':'Speech preview',stub:'Stub',queued:'Queued',failed:'Failed'}[rec.state] || 'Queued';
     const marks = rec.bookmarks.map(t=>'<button data-mark="'+t+'" '+(rec.playable?'':'disabled')+' title="Seek to bookmark">'+duration(t)+'</button>').join('');
-    rows += '<article class="track" data-recording="'+escape(rec.recording_id)+'"><div title="'+escape(rec.recording_id)+'"><strong>'+escape((rec.timestamp==null?'Time unknown':clock(rec.timestamp))+' · '+lengthLabel(rec.seconds)+(rec.boot!=null?' · boot '+rec.boot+' #'+rec.recording_number:''))+'</strong>'+(rec.time_uncertain?'<small>Time approximate</small>':'')+(rec.tag?'<small class="review-tag">'+escape(rec.tag)+'</small>':'')+'</div><span class="metric">'+lengthLabel(rec.seconds)+'</span>'
+    rows += '<article class="track" data-recording="'+escape(rec.recording_id)+'"><div title="'+escape(rec.recording_id)+'"><strong>'+escape((rec.timestamp==null?'Time unknown':clock(rec.timestamp))+' · '+lengthLabel(rec.seconds)+(rec.boot!=null?' · boot '+rec.boot+' #'+rec.recording_number:''))+'</strong>'+(rec.time_uncertain?'<small>Time approximate</small>':'')+(rec.speakers?.length?'<small class="recording-speakers">'+escape(rec.speakers.join(', '))+'</small>':'')+(rec.tag?'<small class="review-tag">'+escape(rec.tag)+'</small>':'')+'</div><span class="metric">'+lengthLabel(rec.seconds)+'</span>'
       +'<div>'+badge(label,rec.state==='failed'?'error':rec.state==='queued'?'warn':'')+(speechLabel?badge(speechLabel,rec.speech==='words'?'good':''):'')+'</div>'+
       '<div class="marks" aria-label="Bookmarks">'+(marks||'<small>No bookmarks</small>')+'</div>'+
       (rec.playable?'<audio controls preload="none" src="'+escape(audio)+'" aria-label="Play '+escape(rec.recording_id)+'"></audio>':'<small>'+(rec.pruned?'Audio expired':'WAV pending')+'</small>')+
@@ -456,20 +456,23 @@ const speakerLabel = span => '<strong class="'+speakerTone(span)+'"'+
 async function openTranscript(recording, offset=0, play=false, citation=null, device=selected) {
   const dialog=byId('transcript-dialog'), detail=byId('transcript-detail');
   const query=citation?'?citation='+encodeURIComponent(citation):'';
-  const {annotation,spans,gaps=[],speech_gaps=[],capture_warnings=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript'+query);
+  const {annotation,spans,gaps=[],speech_gaps=[],capture_warnings=[],recording:rec,provisional,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript'+query);
   if(citation&&!rec?.playable)throw new Error('Source audio unavailable');
   const speakers=[...new Set(spans.map(s=>s.id))];
   const marks=rec?.bookmarks||[];
   const markButtons=marks.map((mark,index)=>'<button class="bookmark" data-time="'+mark+'" data-label="Bookmark '+(index+1)+'"><span aria-hidden="true">◆</span> '+stampTime(mark)+'</button>').join('');
   const lines=spans.map((span,index)=>{
     const attached=marks.filter(m=>m>=span.start_s-.5&&m<(spans[index+1]?.start_s??Infinity)-.5);
-    const confirmed=span.speaker_source==='owner_confirmed';
-    const feedback=span.text.trim()&&(rec?.playable||confirmed)?
-      '<button type="button" class="speaker-feedback" data-feedback="'+index+
-      '" aria-pressed="'+confirmed+'">'+(confirmed?'Undo confirmation':'This is me')+'</button>':'';
+    const confirmed=span.speaker_source==='owner_confirmed', negative=span.speaker_source==='owner_negative';
+    const feedback=!provisional&&span.text.trim()&&(rec?.playable||confirmed||negative)?
+      '<div class="feedback-actions"><button type="button" class="speaker-feedback" data-feedback="'+index+
+      '" data-kind="positive" aria-pressed="'+confirmed+'">'+(confirmed?'Undo confirmation':'This is me')+
+      '</button><button type="button" class="speaker-feedback" data-feedback="'+index+
+      '" data-kind="negative" aria-pressed="'+negative+'">'+(negative?'Undo Not me':'Not me')+'</button></div>':'';
     return '<div class="transcript-row" id="span-'+index+'" data-mine="'+Boolean(span.is_anthony)+'"><button data-time="'+Number(span.start_s)+'" aria-label="Play from '+stampTime(span.start_s)+'">'+stampTime(span.start_s)+'</button>'+speakerLabel(span)+'<div><p>'+escape(span.text)+(attached.length?'<small class="marked"><span aria-hidden="true">◆</span> Bookmark '+attached.map(stampTime).join(', ')+'</small>':'')+'</p>'+feedback+'</div></div>';
   }).join('');
   detail.innerHTML='<div class="transcript-top"><p class="context">TRANSCRIPT</p><h2 id="transcript-title">'+escape(recording)+'</h2><p class="hint">'+(rec?lengthLabel(rec.seconds)+' · ':'')+escape(annotation.tag||'No tag')+'</p></div>'+
+    (provisional?'<p class="empty" role="status">Speech preview, full transcript pending</p>':'')+
     (speaker_feedback_stale?'<p class="hint">Speaker confirmations changed. Re-run this recording for updated automatic labels.</p>':'')+
     (capture_warnings.length?'<details class="transcript-edit"><summary>Capture warnings</summary><ul>'+capture_warnings.map(chunk=>{
       const facts=[];
@@ -526,18 +529,19 @@ async function openTranscript(recording, offset=0, play=false, citation=null, de
     const feedback=event.target.closest('[data-feedback]');
     if(feedback){
       const span=spans[Number(feedback.dataset.feedback)];
-      const confirmed=span.speaker_source!=='owner_confirmed';
+      const negative=feedback.dataset.kind==='negative';
+      const confirmed=span.speaker_source!==(negative?'owner_negative':'owner_confirmed');
       feedback.disabled=true;
       try{
         await api(keyPath(device,recording)+'/speaker-feedback','PUT',{
-          start_s:span.start_s,end_s:span.end_s,text:span.text,confirmed
+          start_s:span.start_s,end_s:span.end_s,text:span.text,confirmed,negative
         });
         if(selected===device&&dialog.open&&detail.contains(feedback)){
           const offset=audio?.currentTime||0;
           dialog.close();
           await openTranscript(recording,offset,false,citation,device);
         }
-        showNotice(confirmed?'Your speaker confirmation was saved.':'Speaker confirmation removed.');
+        showNotice(confirmed?(negative?'Saved as another speaker.':'Your speaker confirmation was saved.'):'Speaker feedback removed.');
       }catch(error){
         feedback.disabled=false;
         showNotice(error.message,true);
@@ -547,7 +551,9 @@ async function openTranscript(recording, offset=0, play=false, citation=null, de
     const target=event.target.closest('[data-time]');
     if(target)jump(Number(target.dataset.time),true,target.classList.contains('bookmark') ? 0.5 : 0);
   };
-  dialog.showModal();
+  const split=!citation&&viewName()==='recordings'&&matchMedia('(min-width:700px) and (max-width:1100px)').matches;
+  dialog.classList.toggle('transcript-pane',split);
+  if(split)dialog.show();else dialog.showModal();
   if(offset||play){
     if(audio&&!audio.readyState)audio.addEventListener('loadedmetadata',()=>jump(offset,play),{once:true});
     else jump(offset,play);

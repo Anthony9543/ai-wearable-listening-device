@@ -413,7 +413,7 @@ def selftest(root, args):
                     speech = wav.readframes(wav.getnframes())
                 pair = segment("speech", complete=False, speech=speech)
                 check_ack(expect(client.send(*pair), 200), *pair)
-            run_worker(data, "--model-dir", args.model_dir)
+            run_worker(data, "--model-dir", args.model_dir, "--no-defer-during-drain")
             assert result(data, "ordered")[1]["engine"] == "faster-whisper"
             if args.speech_wav:
                 value = result(data, "speech")[1]

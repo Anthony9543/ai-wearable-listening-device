@@ -96,7 +96,7 @@ static_assert((micDmaDescriptors - 1) * micDmaFrames * 1000 / sampleRate >= 2000
               "Microphone DMA must hold at least two seconds with one descriptor in flight");
 constexpr size_t fullBytes = sampleRate * sampleBytes * 300;
 constexpr int batteryPin = 5;
-constexpr char firmwareVersion[] = "1.4.0";
+constexpr char firmwareVersion[] = "1.4.1";
 constexpr size_t blockBytes = 512;
 constexpr unsigned maxBookmarks = 128;
 constexpr uint32_t flushIntervalMs = 5000;
@@ -1275,9 +1275,7 @@ bool sendDeviceStatus(int queued, bool legacy = false) {
   else if (storageFull) report["last_error"] = "SD_SPACE_LOW";
   else if (batteryGuard.low()) report["last_error"] = "LOW_BATTERY";
   if (legacy) {
-    for (const char *field : {"drain_kib_s", "terminal_recording", "drain_total", "drain_processed",
-                              "speech_pending", "speech_processed", "recorded_while_undocked",
-                              "storage_full", "low_battery", "dock_id", "dock_started_ms", "dock_boundary_unknown"})
+    for (const char *field : CapturePolicy::legacyStatusOmissions)
       report.remove(field);
     report["last_error"] = "PC_PROTOCOL_OLD";
   } else {

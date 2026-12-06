@@ -156,7 +156,7 @@ class DayIndex:
             rows = db.execute(fields+" WHERE s.rowid>? AND "+active,(after,)).fetchall()
             rows.extend(db.execute(fields+" JOIN retry q ON q.source_id=s.rowid WHERE "+active))
             rows.extend(db.execute(fields+" JOIN span old ON old.source_id=s.rowid WHERE s.rowid<=? "
-                                   "AND s.recorded_start_wall IS NOT NULL AND s.recorded_start_wall IS NOT old.captured "
+                                   "AND s.boot_ms IS NOT NULL AND s.recorded_start_wall IS NOT old.captured "
                                    "AND "+active,(after,)))
             changed = set()
             values = []
@@ -248,11 +248,16 @@ class DayIndex:
                      for part in db.execute(sql,(row["device"],row["recording"]))
                      for mark in json.loads(part["marks"])]
         state = recording_state(row)
-        speech, partial = None, False
+        speech, partial, speakers = None, False, []
         if state in ("faster-whisper","speech-preview") and row["result_path"]:
             result = sidecar(self.store.root / row["result_path"])
             partial = bool(result.get("partial"))
             utterances = result.get("utterances")
+            note = json.loads(row["annotation"] or "{}")
+            if isinstance(utterances, list):
+                speakers = list(dict.fromkeys(span["speaker"] for span in transcript(
+                    self.store,row,note.get("speakers",{}),note.get("anthony_passages",()),
+                    note.get("not_anthony_passages",())) if span["text"].strip()))[:3]
             if isinstance(utterances, list):
                 if any(any(c.isalnum() for c in span["text"]) for span in utterances):
                     speech = "words"
@@ -261,7 +266,7 @@ class DayIndex:
                 else:
                     speech = "no_words"
         return {"device_id":row["device"],"recording_id":row["recording"],"timestamp":timestamp,
-                "boot":boot,"recording_number":number,"speech":speech,"partial":partial,
+                "boot":boot,"recording_number":number,"speech":speech,"partial":partial,"speakers":speakers,
                 "upload_received":row["received"],"upload_expected":row["expected"],
                 "time_uncertain":row["recorded"] is None,"seconds":row["seconds"],
                 "bookmarks":bookmarks[:limit],"state":state,
@@ -329,7 +334,7 @@ class DayIndex:
             jobs[key] = state
             if key not in spans_by_record:
                 note = json.loads(row["payload"] or "{}")
-                spans_by_record[key] = transcript(self.store, row, note.get("speakers", {}), note.get("anthony_passages", ()))
+                spans_by_record[key] = transcript(self.store, row, note.get("speakers", {}), note.get("anthony_passages", ()), note.get("not_anthony_passages", ()))
             marks = [row["start"]+value/RATE for value in json.loads(row["marks"])
                      if lower <= row["start"]+value/RATE < upper]
             blocks.append({"recording":key,"seq":row["seq"],"start":start,"end":end,
@@ -456,6 +461,7 @@ class ConfirmedPassage(BaseModel):
 
 class PassageFeedback(ConfirmedPassage):
     confirmed: bool = True
+    negative: bool = False
 
 
 class ReviewUpdate(BaseModel):
@@ -495,12 +501,13 @@ def passage_matches(span, passage):
             abs(span["end_s"] - passage["end_s"]) <= 0.5)
 
 
-def transcript(store, row, names, anthony_passages=()):
+def transcript(store, row, names, anthony_passages=(), not_anthony_passages=()):
     if not row["result_path"]:
         return []
     artifact = store.root / row["result_path"]
     spans = []
-    for span in sidecar(artifact).get("utterances", []):
+    contents = sidecar(artifact)
+    for span in contents.get("utterances", []):
         key = span.get("speaker") or "Speaker 1"
         item = {"id": key, "speaker": names.get(key, key),
                 "start_s": span["start_s"], "end_s": span["end_s"], "text": span["text"]}
@@ -509,6 +516,12 @@ def transcript(store, row, names, anthony_passages=()):
         if any(passage_matches(span, passage) for passage in anthony_passages):
             item.update(id="Anthony", speaker="Anthony", speaker_score=None,
                         is_anthony=True, speaker_source="owner_confirmed")
+        if any(passage_matches(span, passage) for passage in not_anthony_passages):
+            turns = [turn for turn in contents.get("speaker_turns", ())
+                     if turn["start_s"] < span["end_s"] and turn["end_s"] > span["start_s"]]
+            others = {turn["speaker"] for turn in turns if turn.get("speaker","").startswith("Other")}
+            label = next(iter(others)) if len(others)==1 else key if key.startswith("Other") else "Other speaker"
+            item.update(id=label, speaker=label, speaker_score=None, is_anthony=False, speaker_source="owner_negative")
         spans.append(item)
     return spans
 
@@ -522,7 +535,7 @@ def active_recording(connection, device, recording):
 
 
 def recording_moments(store, row):
-    if not row["result_path"] or row["revision"] != row["done_revision"]:
+    if row["result_engine"] != "faster-whisper" or not row["result_path"] or row["revision"] != row["done_revision"]:
         return []
     candidates = sidecar(store.root / row["result_path"]).get("moments", [])
     return [moment for moment in candidates if "id" in moment and "rules" in moment]
@@ -543,8 +556,9 @@ def purge_recording(store, device, recording):
                 connection.execute("INSERT OR IGNORE INTO deleted_recordings(device_id,recording_id) VALUES (?,?)", key)
                 connection.execute("DELETE FROM recording_annotations WHERE device_id=? AND recording_id=?", key)
                 connection.execute("DELETE FROM moment_reviews WHERE device_id=? AND recording_id=?", key)
-                connection.execute("""DELETE FROM segment_speech WHERE receipt_id IN
-                    (SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?)""", key)
+                for table in ("segment_speech","segment_speech_preview"):
+                    connection.execute(f"""DELETE FROM {table} WHERE receipt_id IN
+                        (SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?)""", key)
             try:
                 purge_sources(store.root, device, recording)
                 for receipt in receipts:
@@ -654,6 +668,14 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
     @app.get("/")
     def index():
         return FileResponse(ASSETS / "index.html", media_type="text/html")
+
+    @app.get("/manifest.webmanifest")
+    def manifest():
+        return FileResponse(ASSETS / "manifest.webmanifest", media_type="application/manifest+json")
+
+    @app.get("/wearable-icon.png")
+    def wearable_icon():
+        return FileResponse(ASSETS / "wearable-icon.png", media_type="image/png")
 
     @app.get("/app.js")
     def javascript():
@@ -800,7 +822,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 WHERE d.device_id=r.device_id AND d.recording_id=r.recording_id) ORDER BY changed_at DESC""", (device,))
             for row in rows:
                 note = json.loads(row["payload"] or "{}")
-                spans = transcript(store, row, note.get("speakers", {}), note.get("anthony_passages", ()))
+                spans = transcript(store, row, note.get("speakers", {}), note.get("anthony_passages", ()), note.get("not_anthony_passages", ()))
                 matches.extend({**span, "recording_id": row["recording_id"]} for span in spans
                                if (not mine or span.get("is_anthony")) and
                                all(term in span["text"].casefold() for term in terms))
@@ -815,7 +837,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
         items = []
         with store.connect() as db:
             recordings = db.execute(
-                """SELECT * FROM recordings r WHERE device_id=? AND revision=done_revision AND result_path IS NOT NULL
+                """SELECT * FROM recordings r WHERE device_id=? AND revision=done_revision AND result_engine='faster-whisper' AND result_path IS NOT NULL
                    AND NOT EXISTS(SELECT 1 FROM deleted_recordings d
                        WHERE d.device_id=r.device_id AND d.recording_id=r.recording_id)
                    ORDER BY changed_at DESC, recording_id LIMIT 51 OFFSET ?""", (device, (page - 1) * 50)
@@ -851,7 +873,8 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
                               (device,recording)).fetchone()
             pruned = db.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone()
-            if citation is not None and (pruned or row["done_revision"] != row["revision"] or
+            if citation is not None and (pruned or row["result_engine"] != "faster-whisper" or
+                                         row["done_revision"] != row["revision"] or
                                          digest([row["revision"], row["result_path"]]) != citation):
                 raise Rejected(410, "SOURCE_AUDIO_UNAVAILABLE", "Source audio unavailable")
             warnings = capture_warnings(store, db, device, recording)
@@ -868,7 +891,8 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             with store.connect() as db:
                 stale_feedback = artifact["speaker_feedback_hash"] != speaker_feedback_hash(
                     confirmed_speaker_rows(db, device, recording))
-        return {"annotation":annotation,"spans":transcript(store,row,annotation["speakers"],annotation.get("anthony_passages", ())),
+        return {"annotation":annotation,"spans":transcript(store,row,annotation["speakers"],annotation.get("anthony_passages", ()), annotation.get("not_anthony_passages", ())),
+                "provisional": row["result_engine"] == "speech-preview" or bool(artifact.get("provisional")),
                 "speaker_feedback_stale": stale_feedback,
                 "capture_warnings": warnings,
                 "gaps":artifact.get("gaps", []),
@@ -883,20 +907,24 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             row = active_recording(db, device, recording)
             if not row:
                 raise Rejected(404, "RECORDING_NOT_FOUND", "Recording not found")
-            requested = update.model_dump(exclude={"confirmed"})
-            matches = [span for span in transcript(store, row, {}) if passage_matches(span, requested)]
-            if row["revision"] != row["done_revision"] or len(matches) != 1:
+            requested = update.model_dump(exclude={"confirmed", "negative"})
+            matches = [span for span in transcript(store, row, {})
+                       if all(span[field] == requested[field] for field in ("start_s","end_s","text"))]
+            if row["result_engine"] != "faster-whisper" or row["revision"] != row["done_revision"] or len(matches) != 1:
                 raise Rejected(409, "PASSAGE_CHANGED", "Refresh the transcript before confirming the speaker")
             note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
                               (device, recording)).fetchone()
             payload = json.loads(note["payload"]) if note else {"tag": "", "speakers": {}}
             span = matches[0]
-            passages = [entry for entry in payload.get("anthony_passages", ()) if not passage_matches(span, entry)]
+            field = "not_anthony_passages" if update.negative else "anthony_passages"
+            other = "anthony_passages" if update.negative else "not_anthony_passages"
+            passages = [entry for entry in payload.get(field, ()) if not passage_matches(span, entry)]
             if update.confirmed:
                 if len(passages) >= 100:
                     raise Rejected(422, "FEEDBACK_LIMIT", "This recording has 100 confirmed passages")
                 passages.append({field: span[field] for field in ("start_s", "end_s", "text")})
-            payload["anthony_passages"] = passages
+                payload[other] = [entry for entry in payload.get(other, ()) if not passage_matches(span, entry)]
+            payload[field] = passages
             db.execute("""INSERT INTO recording_annotations VALUES (?,?,?) ON CONFLICT(device_id,recording_id)
                           DO UPDATE SET payload=excluded.payload""", (device, recording, json.dumps(payload)))
         return {"saved": True}
@@ -913,7 +941,14 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
                               (device, recording)).fetchone()
             payload = update.model_dump(exclude_none=True)
+            previous = json.loads(note["payload"]) if note else {}
+            if "not_anthony_passages" in previous:
+                payload["not_anthony_passages"] = previous["not_anthony_passages"]
             if update.anthony_passages is not None:
+                if row["result_engine"] != "faster-whisper":
+                    raise Rejected(409, "PASSAGE_CHANGED", "Full transcript pending")
+                payload["not_anthony_passages"] = [entry for entry in payload.get("not_anthony_passages", ())
+                    if not any(passage_matches(entry, confirmed) for confirmed in payload["anthony_passages"])]
                 spans = transcript(store, row, {})
                 if any(p["end_s"] <= p["start_s"] or sum(passage_matches(s, p) for s in spans) != 1
                        for p in payload["anthony_passages"]):
@@ -957,8 +992,9 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 raise Rejected(404, "RECORDING_NOT_FOUND", "Recording not found")
             if connection.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone():
                 raise Rejected(410, "AUDIO_PRUNED", "Audio expired under the local retention policy")
-            connection.execute("""DELETE FROM segment_speech WHERE receipt_id IN
-                (SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?)""", (device, recording))
+            for table in ("segment_speech","segment_speech_preview"):
+                connection.execute(f"""DELETE FROM {table} WHERE receipt_id IN
+                    (SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?)""", (device, recording))
             connection.execute(
                 """UPDATE recordings SET work_epoch=work_epoch+1,done_revision=0,retry_after=0,last_error=NULL
                    WHERE device_id=? AND recording_id=?""", (device, recording)
@@ -980,7 +1016,9 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
     def audio(device: Identifier, recording: Identifier, citation: Identifier | None = None):
         with store.connect() as connection:
             row = active_recording(connection, device, recording)
-            if citation is not None and (not row or digest([row["revision"], row["result_path"]]) != citation):
+            if citation is not None and (not row or row["result_engine"] != "faster-whisper" or
+                                         row["done_revision"] != row["revision"] or
+                                         digest([row["revision"], row["result_path"]]) != citation):
                 raise Rejected(410, "SOURCE_AUDIO_UNAVAILABLE", "Source audio unavailable")
             if connection.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone():
                 if citation is not None:

@@ -1,6 +1,7 @@
 #include "../Phase1b/Wearable/CapturePolicy.h"
 
 #include <cassert>
+#include <string_view>
 #include <vector>
 #include <utility>
 
@@ -19,6 +20,12 @@ int main() {
   static_assert(!validSeal(true,3,4));
   static_assert(validSeal(true,4,4));
   static_assert(!validSeal(true,UINT32_MAX,4));
+  const auto omitted = [](std::string_view field) {
+    return std::any_of(std::begin(legacyStatusOmissions),std::end(legacyStatusOmissions),
+                       [field](const char *name){return field==name;});
+  };
+  assert(omitted("boot_ms") && omitted("bad_seal_groups") && omitted("drain_kib_s") &&
+         omitted("drain_total") && omitted("drain_processed") && !omitted("last_error"));
   static_assert(!acceptsProtocol(0,false,false));
   static_assert(!acceptsProtocol(2,true,false));
   static_assert(acceptsProtocol(2,true,true));

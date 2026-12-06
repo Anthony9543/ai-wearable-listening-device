@@ -59,11 +59,11 @@ def next_job(store, settle, real_model, queue_grace=120, preview=False):
                  AND NOT EXISTS (SELECT 1 FROM pruned_audio p
                      WHERE p.device_id=r.device_id AND p.recording_id=r.recording_id)
                  AND (NOT ? OR (EXISTS (
-                      SELECT 1 FROM segments s JOIN segment_speech v USING(receipt_id)
+                      SELECT 1 FROM segments s JOIN segment_speech_preview v USING(receipt_id)
                       WHERE s.device_id=r.device_id AND s.recording_id=r.recording_id AND s.speech_score>=5
                         AND v.utterances<>'[]') AND NOT EXISTS (
                       SELECT 1 FROM segments s WHERE s.device_id=r.device_id AND s.recording_id=r.recording_id
-                        AND s.speech_score>=5 AND NOT EXISTS(SELECT 1 FROM segment_speech v WHERE v.receipt_id=s.receipt_id))))
+                        AND s.speech_score>=5 AND NOT EXISTS(SELECT 1 FROM segment_speech_preview v WHERE v.receipt_id=s.receipt_id))))
                  AND r.changed_at <= ? AND r.retry_after <= ?
                  AND (NOT EXISTS (SELECT 1 FROM segments s WHERE s.device_id=r.device_id
                        AND s.recording_id=r.recording_id AND s.recording_end_seq IS NOT NULL)
@@ -148,9 +148,10 @@ class AnalysisSuperseded(Exception):
     pass
 
 
-def analyze_segment(store, device, receipt, model, vad):
+def analyze_segment(store, device, receipt, model, vad, *, preview=False):
+    table = 'segment_speech_preview' if preview else 'segment_speech'
     with store.connect() as db:
-        cached = db.execute("SELECT * FROM segment_speech WHERE receipt_id=?", (receipt,)).fetchone()
+        cached = db.execute(f"SELECT * FROM {table} WHERE receipt_id=?", (receipt,)).fetchone()
         if cached is not None:
             return cached
         meta = json.loads((store.segments / f"{receipt}.json").read_text(encoding="utf-8"))
@@ -165,17 +166,18 @@ def analyze_segment(store, device, receipt, model, vad):
                              (device, meta["recording_id"])).fetchone()[0]
         if epoch != current:
             raise AnalysisSuperseded()
-        db.execute("INSERT OR REPLACE INTO segment_speech VALUES (?,?,?,?,?,?,?,?,?)", (receipt, *result))
-        return db.execute("SELECT * FROM segment_speech WHERE receipt_id=?", (receipt,)).fetchone()
+        db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?,?,?,?,?)", (receipt, *result))
+        return db.execute(f"SELECT * FROM {table} WHERE receipt_id=?", (receipt,)).fetchone()
 
 
 def next_analysis(store, priority_only=False):
+    table = 'segment_speech_preview' if priority_only else 'segment_speech'
     with store.connect() as db:
-        return db.execute('''SELECT s.device_id,s.receipt_id FROM segments s JOIN recordings r USING(device_id,recording_id)
+        return db.execute(f'''SELECT s.device_id,s.receipt_id FROM segments s JOIN recordings r USING(device_id,recording_id)
             WHERE (r.revision>r.done_revision OR r.result_engine IN ('stub','speech-preview')) AND r.retry_after<=?
               AND (NOT ? OR s.speech_score>=5)
               AND (SELECT paused FROM worker_control WHERE id=1)=0
-              AND NOT EXISTS (SELECT 1 FROM segment_speech v WHERE v.receipt_id=s.receipt_id)
+              AND NOT EXISTS (SELECT 1 FROM {table} v WHERE v.receipt_id=s.receipt_id)
               AND NOT EXISTS (SELECT 1 FROM deleted_recordings d WHERE d.device_id=s.device_id AND d.recording_id=s.recording_id)
               AND NOT EXISTS (SELECT 1 FROM pruned_audio p WHERE p.device_id=s.device_id AND p.recording_id=s.recording_id)
             ORDER BY s.ingested_at,s.segment_seq LIMIT 1''', (time.time(),priority_only)).fetchone()
@@ -219,12 +221,12 @@ def process(store, job, segments, model, labeler=None, rules=None, vad=None, pre
         unavailable = dict(vad_decision="error", language=None, utterances="[]")
         analyses = [
             unavailable if preview and (row["speech_score"] or 0) < 5 else
-            analyze_segment(store, device, row["receipt_id"], model, vad or {}) for row in segments
+            analyze_segment(store, device, row["receipt_id"], model, vad or {}, preview=preview) for row in segments
         ]
         transcript = label_transcript(assemble(segments, analyses), wav, labeler)
     if labeler is not None and labeler.feedback_hash is not None:
         transcript["speaker_feedback_hash"] = labeler.feedback_hash
-    transcript["moments"] = select_moments(transcript["utterances"], rules if rules is not None else load_rules())
+    transcript["moments"] = [] if preview else select_moments(transcript["utterances"], rules if rules is not None else load_rules())
     # Local Qwen may later turn utterances into data-only proposals.
     gaps = segment_gaps(segments)
     result = {
@@ -265,7 +267,7 @@ def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None
         segment = next_analysis(store, preview) if model is not None else None
         if segment is not None:
             try:
-                analyze_segment(store, *tuple(segment), model, vad or {})
+                analyze_segment(store, *tuple(segment), model, vad or {}, preview=preview)
             except AnalysisSuperseded:
                 return True
             except Exception as exc:

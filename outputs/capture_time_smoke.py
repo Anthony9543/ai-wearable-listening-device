@@ -54,13 +54,22 @@ def check(root):
         assert [r["recording_id"] for r in rows]==[newest,unknown,second,first],rows
         assert rows[1]["time_uncertain"]
 
+    independent = datetime.now(timezone.utc)
+    _, synced_before_collision = add(16,3,synced=independent.isoformat())
+    with store.connect() as db:
+        assert db.execute("SELECT time_source FROM segments WHERE recording_id=?",
+                          (synced_before_collision,)).fetchone()[0] == "backdated"
     with TestClient(create_app(root,{DEVICE:TEST_KEY}),base_url="https://testserver") as client:
         assert report(client,now+1,boot_id=early,boot_ms=20,queue_count=0).status_code==200
-    _, collided = add(16,3,synced=datetime.now(timezone.utc).isoformat())
+    _, collided = add(16,4,synced=datetime.now(timezone.utc).isoformat())
     with store.connect() as db:
         assert db.execute("SELECT collision FROM boot_observations WHERE boot_id=?",(early,)).fetchone()[0]
         assert tuple(db.execute("SELECT recorded_start_wall,time_source FROM segments WHERE recording_id=?",
-                                (collided,)).fetchone()) == (None,"approximate")
+                                (collided,)).fetchone())[1] == "synced"
+        assert tuple(db.execute("SELECT recorded_start_wall,time_source FROM segments WHERE recording_id=?",
+                                (first,)).fetchone()) == (None,"approximate")
+        assert tuple(db.execute("SELECT recorded_start_wall,time_source FROM segments WHERE recording_id=?",
+                                (synced_before_collision,)).fetchone()) == (independent.timestamp(),"synced")
     for seq in (4,0,3,1):
         _, sealed = add(19,1,seq,4)
     with store.connect() as db:
@@ -95,13 +104,18 @@ def check(root):
         live.backup(copied)
         copied.execute("DROP INDEX segments_boot_order")
         copied.execute("ALTER TABLE segments DROP COLUMN recorded_start_wall")
+        copied.execute("ALTER TABLE segments DROP COLUMN synced_wall")
+        copied.execute("DROP TABLE segment_speech_preview")
+        copied.execute("DROP TABLE analysis_cache_control")
         copied.execute("DELETE FROM boot_clock")
         copied.execute("DELETE FROM boot_observations")
         copied.commit()
+    with TestClient(dashboard_app(migration),base_url="http://127.0.0.1:8766") as dash:
+        assert dash.get("/api/overview").status_code == 200
     migrated = Store(migration)
     with migrated.connect() as db:
         assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
-        assert db.execute("SELECT count(*) FROM segments").fetchone()[0]==13
+        assert db.execute("SELECT count(*) FROM segments").fetchone()[0]==14
         assert db.execute("SELECT count(*) FROM segments WHERE recorded_start_wall IS NOT NULL").fetchone()[0]>=1
     print("PASS capture backdating, undated boot placement, skew/collision guards, late chunk reprocessing and migration")
 

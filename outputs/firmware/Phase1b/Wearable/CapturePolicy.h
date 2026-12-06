@@ -47,6 +47,13 @@ constexpr bool retryReusedSocket(bool reused, bool acknowledged, bool terminal, 
   return reused && !acknowledged && !terminal && docked;
 }
 
+// Fields introduced after the PC schema that can receive PC_PROTOCOL_OLD.
+constexpr const char *legacyStatusOmissions[] = {
+  "boot_ms", "bad_seal_groups", "drain_kib_s", "terminal_recording", "drain_total", "drain_processed",
+  "speech_pending", "speech_processed", "recorded_while_undocked", "storage_full", "low_battery",
+  "dock_id", "dock_started_ms", "dock_boundary_unknown",
+};
+
 constexpr bool validSeal(bool parsed, uint64_t persisted, uint64_t highest) {
   return parsed && persisted >= highest && persisted <= 300;
 }

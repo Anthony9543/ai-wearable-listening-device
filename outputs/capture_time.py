@@ -6,6 +6,30 @@ LOG = logging.getLogger(__name__)
 IDENTITY = re.compile(r"^(?:mic|sim)-[0-9a-f]{12}-([0-9a-f]{16})-([0-9]{1,20})$")
 
 
+def mark_collision(db, device, boot):
+    db.execute("""INSERT INTO boot_observations(device_id,boot_id,collision) VALUES (?,?,1)
+        ON CONFLICT(device_id,boot_id) DO UPDATE SET collision=1""", (device, boot))
+    LOG.warning("Wearable boot identifier reused or its monotonic clock moved backwards")
+
+
+def has_collision(db, device, boot):
+    return bool(db.execute("SELECT 1 FROM boot_observations WHERE device_id=? AND boot_id=? AND collision=1",
+                           (device, boot)).fetchone())
+
+
+def observe_status(db, device, boot, wall_ms, boot_ms):
+    previous = db.execute("SELECT last_status_ms FROM boot_observations WHERE device_id=? AND boot_id=?",
+                          (device, boot)).fetchone()
+    if previous and previous[0] is not None and boot_ms < previous[0]:
+        mark_collision(db, device, boot)
+    if has_collision(db, device, boot):
+        return
+    db.execute("""INSERT INTO boot_observations(device_id,boot_id,last_status_ms) VALUES (?,?,?)
+        ON CONFLICT(device_id,boot_id) DO UPDATE SET last_status_ms=excluded.last_status_ms""",
+               (device, boot, boot_ms))
+    observe_offset(db, device, boot, wall_ms - boot_ms)
+
+
 def observe_offset(db, device, boot, offset):
     last = db.execute("SELECT offset_ms FROM boot_clock WHERE device_id=? AND boot_id=?", (device, boot)).fetchone()
     if last and abs(last[0] - offset) > MAX_OFFSET_JUMP_MS:
@@ -22,6 +46,22 @@ def observe_offset(db, device, boot, offset):
 
 
 def captured_fields(db, meta, captured):
+    if meta.boot_ms is not None:
+        if has_collision(db, meta.device_id, meta.boot_id):
+            return None, "approximate", None
+        match = IDENTITY.fullmatch(meta.recording_id)
+        if match:
+            # Compare capture coordinates, rather than the speech-first arrival order.
+            counter = match[2].zfill(20)
+            inconsistent = db.execute("""SELECT 1 FROM segments WHERE device_id=? AND boot_id=?
+                AND boot_ms IS NOT NULL AND (
+                    ((substr(recording_id,-20),segment_seq) < (?,?) AND boot_ms>?) OR
+                    ((substr(recording_id,-20),segment_seq) > (?,?) AND boot_ms<?))
+                LIMIT 1""", (meta.device_id,meta.boot_id,counter,meta.segment_seq,meta.boot_ms,
+                            counter,meta.segment_seq,meta.boot_ms)).fetchone()
+            if inconsistent:
+                mark_collision(db, meta.device_id, meta.boot_id)
+                return None, "approximate", None
     measured = round(captured * 1000) - meta.boot_ms if captured is not None and meta.boot_ms is not None else None
     offset = None
     if meta.boot_ms is not None:

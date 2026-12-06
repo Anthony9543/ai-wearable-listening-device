@@ -225,7 +225,7 @@ struct QueuedChunk {
 };
 std::vector<QueuedChunk> uploadQueue;
 bool uploadQueueLoaded = false;
-unsigned drainTotal = 0, drainSent = 0, drainSpeechPending = 0, drainSpeechSent = 0;
+unsigned drainTotal = 0, drainSent = 0, drainSpeechPending = 0, drainSpeechSent = 0, badSealGroups = 0;
 FILE *activePcm = nullptr;
 size_t activeBytes = 0;
 psa_hash_operation_t activeHash = PSA_HASH_OPERATION_INIT;
@@ -551,23 +551,15 @@ bool recoverSegment(const String &base) {
   size_t wireBytes = 0, bytes = 0;
   bool good = journalRead && statRead && info.st_size >= 0 && target > 0 && target <= fullBytes;
   if (good && compressed) {
-    const size_t fileBytes = info.st_size;
-    while (fileBytes - wireBytes >= ImaAdpcm::headerBytes) {
-      feedLoopWatchdog();
-      uint8_t header[ImaAdpcm::headerBytes];
-      good = fread(header, 1, sizeof header, file) == sizeof header;
-      const unsigned samples = good ? ImaAdpcm::intactSamples(
-          header, fileBytes - wireBytes, (target - bytes) / sampleBytes) : 0;
-      if (!samples) break;
-      const unsigned blockBytes = ImaAdpcm::encodedBytes(samples);
-      if (blockBytes > fileBytes - wireBytes) break;
-      good = fseek(file, blockBytes - sizeof header, SEEK_CUR) == 0;
-      if (!good) break;
-      wireBytes += blockBytes;
-      bytes += samples * sampleBytes;
-    }
-    // Keep a nonempty file when no intact block can be recovered.
-    good = good && (!fileBytes || wireBytes) && fseek(file, 0, SEEK_SET) == 0;
+    const auto prefix = ImaAdpcm::intactPrefix(info.st_size, target / sampleBytes,
+        [file](size_t offset, uint8_t *header) {
+          feedLoopWatchdog();
+          return fseek(file, offset, SEEK_SET) == 0 &&
+                 fread(header, 1, ImaAdpcm::headerBytes, file) == ImaAdpcm::headerBytes;
+        });
+    wireBytes = prefix.wireBytes;
+    bytes = prefix.samples * sampleBytes;
+    good = prefix.readable && fseek(file, 0, SEEK_SET) == 0;
   } else if (good) {
     const auto plan = CapturePolicy::recoverBytes(info.st_size, target, fullBytes);
     good = plan.valid;
@@ -958,23 +950,22 @@ bool loadUploadQueue() {
       break;
     }
     String name(entry->d_name);
-    if (!(name.startsWith("sim-") || name.startsWith("mic-")) || !name.endsWith(".json")) continue;
-    if (name.startsWith("mic-") && ((usbBench && !usbMicTest) || !Config::useTls || !Config::hmacKey[0])) continue;
+    const bool mic = name.startsWith("mic-");
+    const bool allowed = !mic || ((!usbBench || usbMicTest) && Config::useTls && Config::hmacKey[0]);
+    if (!CapturePolicy::readyCaptureEntry(mic || name.startsWith("sim-"), name.endsWith(".json"), allowed))
+      continue;
     const String path = String(queueDir) + "/" + name.substring(0, name.length() - 5);
-    const String group = recordingBase(path);
     uploadQueue.push_back({path, false, -1});
   }
   closedir(directory);
   if (!scanned) return false;
-  std::sort(uploadQueue.begin(), uploadQueue.end(), [](const QueuedChunk &a, const QueuedChunk &b) {
-    return uploadBefore(a.path, b.path);
-  });
   const int64_t started = esp_timer_get_time();
   drainSpeechPending = 0;
-  for (size_t first = 0; first < uploadQueue.size();) {
+  badSealGroups = CapturePolicy::orderDrainQueue(uploadQueue,
+      [](const QueuedChunk &chunk) { return recordingBase(chunk.path); },
+      [](const QueuedChunk &a, const QueuedChunk &b) { return uploadBefore(a.path,b.path); },
+      [&](size_t first, size_t end) {
     const String group = recordingBase(uploadQueue[first].path);
-    size_t end = first + 1;
-    while (end < uploadQueue.size() && recordingBase(uploadQueue[end].path) == group) ++end;
     bool needsSeal = false, speechRecording = false;
     for (size_t i = first; i < end; ++i) {
       feedLoopWatchdog();
@@ -996,8 +987,7 @@ bool loadUploadQueue() {
         const bool parsed = readJson(path, raw, seal) && seal["seq"].is<unsigned>();
         if (!CapturePolicy::validSeal(parsed, seal["seq"] | 0U, highest)) {
           Serial.println("Invalid persisted recording seal; retaining this group and draining others.");
-          uploadQueue.erase(uploadQueue.begin() + first, uploadQueue.begin() + end);
-          continue;
+          return false;
         }
       } else {
         seal["seq"] = highest;
@@ -1009,12 +999,7 @@ bool loadUploadQueue() {
       uploadQueue[i].speechRecording = speechRecording;
       if (uploadQueue[i].speech) ++drainSpeechPending;
     }
-    first = end;
-  }
-  std::sort(uploadQueue.begin(), uploadQueue.end(), [](const QueuedChunk &a, const QueuedChunk &b) {
-    if (a.speechRecording != b.speechRecording) return a.speechRecording;
-    if (a.speechRecording && recordingBase(a.path) != recordingBase(b.path)) return uploadBefore(b.path, a.path);
-    return uploadBefore(a.path, b.path);
+    return true;
   });
   drainTotal = drainSent + uploadQueue.size();
   Serial.printf("Queue scan: %lu us, %u pending chunks\n",
@@ -1193,7 +1178,7 @@ void tickCharge() {
   chargeEdges = 0;
 }
 
-bool sendDeviceStatus(int queued) {
+bool sendDeviceStatus(int queued, bool legacy = false) {
   if (batterySense && !batterySampled) {
     batteryAdcMv = sampleAdc();
     batteryMv = batteryAdcMv * 2;
@@ -1289,6 +1274,15 @@ bool sendDeviceStatus(int queued) {
   else if (captureFault) report["last_error"] = "SD_CAPTURE_FAILED";
   else if (storageFull) report["last_error"] = "SD_SPACE_LOW";
   else if (batteryGuard.low()) report["last_error"] = "LOW_BATTERY";
+  if (legacy) {
+    for (const char *field : {"drain_kib_s", "terminal_recording", "drain_total", "drain_processed",
+                              "speech_pending", "speech_processed", "recorded_while_undocked",
+                              "storage_full", "low_battery", "dock_id", "dock_started_ms", "dock_boundary_unknown"})
+      report.remove(field);
+    report["last_error"] = "PC_PROTOCOL_OLD";
+  } else {
+    report["bad_seal_groups"] = badSealGroups;
+  }
   const bool ok = deviceControl("/v1/device/status", report, response);
   Serial.printf("Status stack watermark=%lu min_heap=%lu\n",
                 (unsigned long)uxTaskGetStackHighWaterMark(nullptr), (unsigned long)ESP.getMinFreeHeap());
@@ -1411,6 +1405,7 @@ void dockTick() {
   if (Config::useTls && !serverSupportsCaptureProtocol()) {
     if (retryReady) {
       Serial.println("Intake lacks protocol 2 capability; queue retained. Deploy the PC first.");
+      sendDeviceStatus(-1, true);
       clockRefreshedThisDock = false;
       dockTransfer.defer(millis());
     }
@@ -1663,7 +1658,7 @@ void loop() {
       terminalRecording = "";
       uploadQueue.clear();
       uploadQueueLoaded = false;
-      drainTotal = drainSent = drainSpeechPending = drainSpeechSent = 0;
+      drainTotal = drainSent = drainSpeechPending = drainSpeechSent = badSealGroups = 0;
       initialSettingsAttempted = false;
       wifiAttempts = 0;
       Serial.println("Docked.");

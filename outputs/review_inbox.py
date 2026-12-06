@@ -136,7 +136,7 @@ def audio_evidence(root, source, device, recording, revision, utterances):
         captured = None
         try:
             meta = json.loads((root / "segments" / f"{receipt}.json").read_text(encoding="utf-8"))
-            if meta["time_confidence"] == "synced":
+            if meta.get("boot_ms") is None and meta["time_confidence"] == "synced":
                 captured = datetime.fromisoformat(meta["start_time"]).timestamp()
         except (OSError, ValueError, TypeError, KeyError):
             pass

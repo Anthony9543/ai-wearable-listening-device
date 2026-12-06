@@ -134,7 +134,7 @@ function recordings() {
     lastDay = day;
     const audio = keyPath(rec.device_id,rec.recording_id)+'/audio';
     const speechLabel = {words:'Words transcribed',no_speech:'No speech detected',no_words:'No words transcribed'}[rec.speech];
-    const label = rec.upload_expected > rec.upload_received && rec.state==='queued' ? 'Uploading '+rec.upload_received+'/'+rec.upload_expected : {'faster-whisper':rec.partial?'Partial transcript':'Transcribed',stub:'Stub',queued:'Queued',failed:'Failed'}[rec.state] || 'Queued';
+    const label = rec.upload_expected > rec.upload_received && rec.state==='queued' ? 'Uploading '+rec.upload_received+'/'+rec.upload_expected : {'faster-whisper':rec.partial?'Partial transcript':'Transcribed','speech-preview':'Speech preview',stub:'Stub',queued:'Queued',failed:'Failed'}[rec.state] || 'Queued';
     const marks = rec.bookmarks.map(t=>'<button data-mark="'+t+'" '+(rec.playable?'':'disabled')+' title="Seek to bookmark">'+duration(t)+'</button>').join('');
     rows += '<article class="track" data-recording="'+escape(rec.recording_id)+'"><div title="'+escape(rec.recording_id)+'"><strong>'+escape((rec.timestamp==null?'Time unknown':clock(rec.timestamp))+' · '+lengthLabel(rec.seconds)+(rec.boot!=null?' · boot '+rec.boot+' #'+rec.recording_number:''))+'</strong>'+(rec.time_uncertain?'<small>Time approximate</small>':'')+(rec.tag?'<small class="review-tag">'+escape(rec.tag)+'</small>':'')+'</div><span class="metric">'+lengthLabel(rec.seconds)+'</span>'
       +'<div>'+badge(label,rec.state==='failed'?'error':rec.state==='queued'?'warn':'')+(speechLabel?badge(speechLabel,rec.speech==='words'?'good':''):'')+'</div>'+
@@ -680,8 +680,9 @@ function renderStatus() {
   power.hidden=s?.effective_tx_quarter_dbm==null;
   if(!power.hidden) power.textContent='Effective TX '+s.effective_tx_quarter_dbm/4+' dBm'+
     (s.tx_power_source==='bench_override'?' · USB bench override':' · device settings');
-  rejected.hidden=s?.rejected_count==null;
-  if(!rejected.hidden) rejected.textContent='Segments quarantined on SD: '+count(s.rejected_count)+
+  rejected.hidden=s?.rejected_count==null && !s?.bad_seal_groups && s?.last_error!=='PC_PROTOCOL_OLD';
+  if(!rejected.hidden) rejected.textContent=s?.last_error==='PC_PROTOCOL_OLD'?'Audio held on SD · Update PC intake to protocol 2':
+    'Segments quarantined on SD: '+count(s.rejected_count)+(s.bad_seal_groups?' · Recording groups held for unreadable seals: '+count(s.bad_seal_groups):'')+
     (s.last_rejected_code?' · '+s.last_rejected_code:'');
   const charge=({charging:'Charging',done:'Full',fault:'Charge fault',not_docked:'Undocked'})[s?.charge_state] ||
     (s?.charging?'Charging':s?.docked===true?'Docked':s?.docked===false?'Undocked':'Awaiting report');

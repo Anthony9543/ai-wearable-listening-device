@@ -1,5 +1,6 @@
 """Focused regression tests using an isolated synthetic store."""
 import asyncio
+from datetime import date
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,6 +26,25 @@ class ReviewChecks(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.store = Store(self.root)
+
+    def test_day_topics_sort_by_count_then_alphabetically(self):
+        pcm, raw = segment("topic-order", complete=False)
+        self.store.put(parse_metadata(raw), raw, pcm)
+        artifact = self.root / "topics.json"
+        artifact.write_text(json.dumps({"utterances": [{
+            "start_s": 0, "end_s": 0.9, "speaker": "Speaker 1",
+            "text": "zebra violin orange mango apple berry cherry mango today",
+        }]}), encoding="utf-8")
+        with self.store.connect() as db:
+            db.execute("""UPDATE recordings SET done_revision=revision,
+                          result_engine='faster-whisper', result_path='topics.json'
+                          WHERE device_id=? AND recording_id=?""", (DEVICE, "topic-order"))
+        origin = "http://127.0.0.1:8766"
+        with TestClient(dashboard_app(self.root), base_url=origin) as client:
+            response = client.get(f"/api/day/{DEVICE}", params={"day": date.today().isoformat()})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["summary"]["topics"],
+                             ["mango", "apple", "berry", "cherry", "orange", "violin"])
 
     def test_early_auth_rejection_does_not_read_body(self):
         app = intake_app(self.root, {DEVICE: TEST_KEY})

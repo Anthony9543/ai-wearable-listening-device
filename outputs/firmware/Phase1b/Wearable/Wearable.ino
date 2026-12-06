@@ -566,7 +566,8 @@ bool recoverSegment(const String &base) {
       wireBytes += blockBytes;
       bytes += samples * sampleBytes;
     }
-    good = good && fseek(file, 0, SEEK_SET) == 0;
+    // Keep a nonempty file when no intact block can be recovered.
+    good = good && (!fileBytes || wireBytes) && fseek(file, 0, SEEK_SET) == 0;
   } else if (good) {
     const auto plan = CapturePolicy::recoverBytes(info.st_size, target, fullBytes);
     good = plan.valid;

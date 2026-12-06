@@ -2,23 +2,41 @@
 import json
 from pathlib import Path
 import tempfile
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np
 from fastapi.testclient import TestClient
 from after_dock import run_pass
 from dashboard import create_app
-from fake_device import changed, segment
+from fake_device import segment
 from protocol import parse_metadata
 from review_inbox import current_recordings
 from hermes_handoff import make_snapshot
 from speaker_feedback_smoke import seed, DEVICE, SPANS, HEADERS, ORIGIN
 from speaker_labels import SpeakerLabeler, Turn, RATE, unit
 from storage import Store, confirmed_speaker_rows, speaker_feedback_hash, stable_id
-from worker import analyze_segment
+from worker import analyze_segment, run_worker
+
+
+def check_launcher(root):
+    model = root / "local-model"
+    model.mkdir()
+    for name in ("model.bin", "config.json", "tokenizer.json"):
+        (model / name).touch()
+    argv = ["worker", "--data-dir", str(root), "--model-dir", str(model), "--once"]
+    with patch.object(sys, "argv", argv), patch("worker.load_model") as main, \
+         patch("faster_whisper.WhisperModel") as preview, patch("worker.work_once", return_value=False) as run:
+        run_worker()
+    main.assert_called_once_with(model, 2, "cpu")
+    preview.assert_called_once_with(str(model.resolve()), device="cpu", compute_type="int8",
+                                    cpu_threads=1, local_files_only=True, num_workers=1)
+    assert run.call_args.args[2] is main.return_value
+    assert run.call_args.kwargs["hybrid_model"] is preview.return_value
 
 
 def check(root):
+    check_launcher(root)
     store=Store(root)
     seed(store,"fixture",1000)
     seed(store,"preview",1000)

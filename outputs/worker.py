@@ -2,6 +2,7 @@
 import argparse
 import ctypes
 from contextlib import contextmanager
+from functools import partial
 import json
 import logging
 import msvcrt
@@ -142,6 +143,10 @@ def load_model(model_dir, cpu_threads, device="cpu"):
         str(model_dir), device=device, compute_type="float16" if device == "cuda" else "int8", cpu_threads=cpu_threads,
         local_files_only=True, num_workers=1,
     )
+
+
+# The deployed CUDA launcher overrides load_model for the main model only.
+load_preview_model = partial(load_model, cpu_threads=1, device="cpu")
 
 
 class AnalysisSuperseded(Exception):
@@ -354,7 +359,7 @@ def run_worker():
     store = Store(args.data_dir)
     with single_worker(store.root / "worker.lock"):
         model = load_model(args.model_dir, args.cpu_threads, args.device) if args.model_dir else None
-        hybrid = load_model(args.model_dir, 1, "cpu") if model and args.defer_during_drain and args.hybrid_during_drain else None
+        hybrid = load_preview_model(args.model_dir) if model and args.defer_during_drain and args.hybrid_during_drain else None
         while True:
             try:
                 if work_once(store, args.settle_seconds, model, labeler, queue_grace=args.queue_grace_seconds, rules=rules, vad=vad, defer_during_drain=args.defer_during_drain, hybrid_model=hybrid):

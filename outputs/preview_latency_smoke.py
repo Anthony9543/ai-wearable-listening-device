@@ -1,11 +1,9 @@
 """Paced synthetic 10-minute speech recording and one-thread preview resource measurement."""
 import argparse
-from contextlib import closing
 import ctypes as ct
 import hashlib
 import json
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,7 +18,7 @@ from device_control import STATUS
 from phase1b_test import status
 from speech_drain_smoke import serve_fixture, stop_fixture_process
 from speech_filter import analyze
-from worker import load_model, lower_worker_priority
+from worker import load_preview_model, lower_worker_priority
 
 
 def resident():
@@ -54,7 +52,7 @@ def encode(data):
 def run(root,cert,key,model_path,pcm):
     lower_worker_priority()
     baseline = resident()
-    preview = load_model(model_path,1,"cpu")
+    preview = load_preview_model(model_path)
     loaded = resident()
     start = time.monotonic()
     results = analyze(preview,pcm,50)

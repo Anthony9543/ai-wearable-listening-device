@@ -2,7 +2,7 @@
 .pager{display:flex;align-items:center;justify-content:flex-end;gap:var(--s3);margin-top:var(--s3)}
 .moment-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:start;gap:var(--s3);padding:var(--s3) 0;border-bottom:1px solid var(--line)}
 .moment-row small{color:var(--muted)}
-@media(max-width:640px){.moment-row{grid-template-columns:auto minmax(0,1fr)}.moment-row .row-actions{grid-column:2}}
+@media(max-width:640px){.moment-row{grid-template-columns:auto minmax(0,1fr)}.moment-row .row-actions{grid-column:2}.moment-row button,.pager button{min-height:44px;min-width:44px}}
 .review-overview p{font-size:13px;margin:var(--s2) 0;max-width:62ch}
 .review-overview canvas{width:100%;height:90px;display:block}
 .review-tag,.marked{color:var(--warning)!important}

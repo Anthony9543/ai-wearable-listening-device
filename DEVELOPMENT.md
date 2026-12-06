@@ -19,7 +19,9 @@ The XIAO ESP32-S3 Sense captures audio to microSD and uploads it over local Wi-F
 
 Hermes coding assignments are separate from the wearable's optional Hermes approval integration.
 
-Hermes is registered against a historical wearable base. The ecosystem manager must re-register it on current main before Hermes takes wearable work. Its editable files are capped at 12,000 bytes each. dashboard.py, app.js, style.css, worker.py, storage.py, intake.py, and review_inbox.py stay with Codex.
+Check the Hermes approval card against the intended `main` commit before starting wearable work. Editable files are capped at 12,000 bytes each. `dashboard.py`, `app.js`, `style.css`, `worker.py`, `storage.py`, `intake.py`, and `review_inbox.py` stay with Codex.
+
+An owner acceptance test is UTF-8 Python up to 4 KiB. Its cwd is `/work`, the read-only fixture root. Only the task's approved writable files are present, at their repo-relative paths, regardless of which checks are selected. `sys.path` includes `/work` and the parent directories of scoped Python files. Use an assertion that fails on the base and passes on the candidate. Import and syntax errors are test errors and do not establish a failing baseline.
 
 ## Hand off work when it helps
 

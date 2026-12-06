@@ -1,5 +1,6 @@
 """Windows LAN intake. Run as a process separate from worker.py."""
 import argparse
+import asyncio
 from contextlib import redirect_stderr
 import hmac
 from ipaddress import ip_address
@@ -25,6 +26,7 @@ from protocol import (
     ENDPOINT, FULL_BYTES, MAX_BODY, MAX_METADATA, RATE, SAMPLE_BYTES,
     Rejected, parse_metadata, sha256, signature, unique_object,
 )
+from ima_adpcm import decode
 from storage import Store
 from device_control import latest, register_routes, report_failure
 
@@ -73,21 +75,30 @@ def verify_and_store(store, keys, signed, raw, audio, state=None, declared_devic
 
     if (meta.format.sample_rate, meta.format.bits, meta.format.channels) != (RATE, 16, 1):
         raise Rejected(422, "UNSUPPORTED_FORMAT", "Phase 1 requires 16 kHz signed little-endian 16-bit mono PCM")
+    wire_bytes = len(audio)
+    if meta.codec == "ima_adpcm":
+        if sha256(audio) != meta.sha256:
+            raise Rejected(422, "CHECKSUM_MISMATCH", "The transmitted audio SHA-256 differs from the sidecar")
+        try:
+            audio = decode(audio, expected_bytes // SAMPLE_BYTES)
+        except ValueError as exc:
+            raise Rejected(422, "INVALID_ADPCM", "ADPCM blocks do not match the signed capture length") from exc
     if (meta.complete and len(audio) != expected_bytes) or (
         not meta.complete and (not 0 < len(audio) < expected_bytes or len(audio) % SAMPLE_BYTES)
     ):
         raise Rejected(422, "PCM_LENGTH_MISMATCH", "PCM must contain the required number of whole samples")
     if any(offset >= len(audio) // SAMPLE_BYTES for offset in meta.bookmarks):
         raise Rejected(422, "INVALID_BOOKMARK", "Bookmark offsets must point to a sample in this segment")
-    if sha256(audio) != meta.sha256:
+    if meta.codec != "ima_adpcm" and sha256(audio) != meta.sha256:
         raise Rejected(422, "CHECKSUM_MISMATCH", "The calculated PCM SHA-256 differs from the sidecar")
-    return store.put(meta, raw, audio)
+    return store.put(meta, raw, audio, wire_bytes=wire_bytes if meta.codec == "ima_adpcm" else None)
 
 
 def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
     store = Store(data_dir)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     register_routes(app, store, keys)
+    active_uploads = 0
 
     def log_failure(device, code):
         with store.connect() as connection:
@@ -100,7 +111,8 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
                 await run_in_threadpool(log_failure, getattr(request.state, "device_id", None), exc.code)
             except sqlite3.Error:
                 LOG.warning("Could not persist intake failure event")
-        return JSONResponse({"error": {"code": exc.code, "message": str(exc)}}, status_code=exc.status)
+        return JSONResponse({"error": {"code": exc.code, "message": str(exc)}}, status_code=exc.status,
+                            headers={"Connection": "close"} if exc.code in ("UPLOAD_READ_TIMEOUT", "CLIENT_DISCONNECT") else None)
 
     @app.get("/healthz")
     async def health():
@@ -108,7 +120,7 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
 
     @app.get("/v1/time")
     async def server_time():
-        return {"unix_time": int(time.time())}
+        return {"unix_time": int(time.time()), "protocol": 2, "codecs": ["pcm_s16le", "ima_adpcm"]}
 
     @app.post(ENDPOINT)
     async def upload(request: Request):
@@ -132,6 +144,10 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
         if length is not None and (len(length) > 10 or int(length) > MAX_BODY):
             raise Rejected(413, "UPLOAD_TOO_LARGE", "Upload exceeds the body limit")
 
+        nonlocal active_uploads
+        started = time.perf_counter()
+        first_byte = body_end = None
+        outcome = "error"
         received = 0
         too_large = False
         tail = b""
@@ -139,20 +155,32 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
         tail_size = len(closing_boundary) + 2
 
         async def limited_receive():
-            nonlocal received, too_large, tail
-            message = await request.receive()
+            nonlocal received, too_large, tail, first_byte, body_end, outcome
+            budget = min(15, max(0, 600 - (time.perf_counter() - started)))
+            try:
+                message = await asyncio.wait_for(request.receive(), timeout=budget)
+            except (asyncio.TimeoutError, TimeoutError):
+                outcome = "server_read_timeout"
+                raise MultiPartException("Upload read timed out") from None
+            if message["type"] == "http.disconnect":
+                outcome = "client_disconnect"
+                raise MultiPartException("Client disconnected")
             chunk = message.get("body", b"")
+            if chunk and first_byte is None:
+                first_byte = time.perf_counter()
             received += len(chunk)
             if received > MAX_BODY:
                 too_large = True
                 raise MultiPartException("Upload exceeds the body limit")
             tail = (tail + chunk[-tail_size:])[-tail_size:]
             if message["type"] == "http.request" and not message.get("more_body"):
+                body_end = time.perf_counter()
                 if not tail.endswith((closing_boundary, closing_boundary + b"\r\n")):
                     raise MultiPartException("Missing closing multipart boundary")
             return message
 
         limited = Request(request.scope, receive=limited_receive)
+        active_uploads += 1
         try:
             async with limited.form(max_files=2, max_fields=0, max_part_size=MAX_METADATA) as form:
                 fields = form.multi_items()
@@ -169,14 +197,35 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
             result = await run_in_threadpool(
                 verify_and_store, store, keys, signed, raw, audio, request.state, declared
             )
-            return JSONResponse(result, status_code=410) if result["status"] == "deleted" else result
+            outcome = result["status"]
+            return JSONResponse(result, status_code=410) if outcome == "deleted" else result
+        except Rejected as exc:
+            outcome = exc.code
+            raise
         except (HTTPException, MultipartParseError, MultiPartException) as exc:
+            if outcome == "server_read_timeout":
+                raise Rejected(408, "UPLOAD_READ_TIMEOUT", "Intake timed out waiting for the upload body") from exc
+            if outcome == "client_disconnect":
+                raise Rejected(499, "CLIENT_DISCONNECT", "Client interrupted the upload body") from exc
             if too_large:
                 raise Rejected(413, "UPLOAD_TOO_LARGE", "Upload exceeds the body limit") from exc
             raise Rejected(400, "INVALID_MULTIPART", "Multipart body could not be parsed") from exc
         except (OSError, sqlite3.Error) as exc:
+            outcome = "storage_failure"
             LOG.error("Storage failure (%s)", type(exc).__name__)
             raise Rejected(503, "STORAGE_UNAVAILABLE", "Storage did not commit the segment. Retry later.") from exc
+
+        finally:
+            finished = time.perf_counter()
+            receive_end = body_end or finished
+            server_state = getattr(app.state, "server_state", None)
+            LOG.info("Upload outcome=%s body_bytes=%d first_byte_ms=%s receive_KiB_s=%.1f "
+                     "post_receive_ms=%.1f active_uploads=%d open_connections=%s",
+                     outcome, received, round((first_byte - started) * 1000, 1) if first_byte else "-",
+                     received / 1024 / max(.001, receive_end - started),
+                     (finished - receive_end) * 1000, active_uploads,
+                     len(server_state.connections) if server_state is not None else "-")
+            active_uploads -= 1
 
     return app
 
@@ -211,12 +260,16 @@ def main():
         print(time.strftime("[%Y-%m-%d %H:%M:%S %z] Intake launch"), file=log)
         try:
             keys = load_keys(args.hmac_keys) if args.hmac else None
-            uvicorn.run(
-                create_app(args.data_dir, keys, allow_legacy_signed_upload=args.allow_legacy_signed_upload),
+            logging.basicConfig(level=logging.INFO, stream=log)
+            app = create_app(args.data_dir, keys, allow_legacy_signed_upload=args.allow_legacy_signed_upload)
+            server = uvicorn.Server(uvicorn.Config(
+                app,
                 host=args.host, port=args.port,
                 ssl_certfile=args.tls_cert, ssl_keyfile=args.tls_key, access_log=False,
-                proxy_headers=False, limit_concurrency=12,
-            )
+                proxy_headers=False, limit_concurrency=12, timeout_keep_alive=15,
+            ))
+            app.state.server_state = server.server_state
+            server.run()
         except Exception:
             traceback.print_exc(file=log)
             raise

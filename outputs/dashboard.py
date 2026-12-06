@@ -22,6 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
 
+from capture_time import recorded_order
 from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
 from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, stable_id
@@ -144,12 +145,15 @@ class DayIndex:
                 db.execute("DELETE FROM retry")
             after = found["source_id"] if current else 0
             fields = """SELECT s.rowid AS source_id,s.device_id,s.recording_id,s.segment_seq,
-                s.receipt_id,s.pcm_bytes,s.ingested_at,r.changed_at FROM intake.segments s
+                s.receipt_id,s.pcm_bytes,s.ingested_at,s.recorded_start_wall,r.changed_at FROM intake.segments s
                 JOIN intake.recordings r USING(device_id,recording_id)"""
             active = """NOT EXISTS(SELECT 1 FROM intake.deleted_recordings d
                 WHERE d.device_id=s.device_id AND d.recording_id=s.recording_id)"""
             rows = db.execute(fields+" WHERE s.rowid>? AND "+active,(after,)).fetchall()
             rows.extend(db.execute(fields+" JOIN retry q ON q.source_id=s.rowid WHERE "+active))
+            rows.extend(db.execute(fields+" JOIN span old ON old.source_id=s.rowid WHERE s.rowid<=? "
+                                   "AND s.recorded_start_wall IS NOT NULL AND s.recorded_start_wall IS NOT old.captured "
+                                   "AND "+active,(after,)))
             changed = set()
             values = []
             pending = []
@@ -158,8 +162,8 @@ class DayIndex:
                 if not isinstance(meta,dict) or "time_confidence" not in meta or "bookmarks" not in meta:
                     pending.append((row["source_id"],))
                     continue
-                captured = None
-                if meta.get("time_confidence") == "synced" and meta.get("start_time"):
+                captured = row['recorded_start_wall']
+                if captured is None and meta.get("time_confidence") == "synced" and meta.get("start_time"):
                     try:
                         captured = datetime.fromisoformat(meta["start_time"]).timestamp()
                     except ValueError:
@@ -168,7 +172,7 @@ class DayIndex:
                 values.append((row["source_id"],row["device_id"],row["recording_id"],row["segment_seq"],
                                row["pcm_bytes"]/(RATE*SAMPLE_BYTES),captured,row["ingested_at"] or row["changed_at"],
                                json.dumps(meta.get("bookmarks",[])),meta.get("battery_mv")))
-            db.executemany("INSERT INTO span VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)",values)
+            db.executemany("INSERT OR REPLACE INTO span VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)",values)
             db.executemany("DELETE FROM retry WHERE source_id=?",((value[0],) for value in values))
             db.executemany("INSERT OR IGNORE INTO retry VALUES (?)",pending)
             if not current or after != head:
@@ -231,14 +235,29 @@ class DayIndex:
                 SELECT 1 FROM intake.deleted_recordings d WHERE d.device_id=span.device AND d.recording_id=span.recording)
                 ORDER BY start""",(device,now-86400,now))]
 
-    def recording(self, db, row, limit=None):
+    def recording(self, db, row, limit=None, *, boot=None, number=None, timestamp=None):
         sql = "SELECT marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq"
         bookmarks = [round(part["offset"]+mark/RATE,3)
                      for part in db.execute(sql,(row["device"],row["recording"]))
                      for mark in json.loads(part["marks"])]
-        return {"device_id":row["device"],"recording_id":row["recording"],"timestamp":row["started"],
-                "time_uncertain":not bool(row["trusted"]),"seconds":row["seconds"],
-                "bookmarks":bookmarks[:limit],"state":recording_state(row),
+        state = recording_state(row)
+        speech, partial = None, False
+        if state == "faster-whisper" and row["result_path"]:
+            result = sidecar(self.store.root / row["result_path"])
+            partial = bool(result.get("partial"))
+            utterances = result.get("utterances")
+            if isinstance(utterances, list):
+                if any(any(c.isalnum() for c in span["text"]) for span in utterances):
+                    speech = "words"
+                elif result.get("no_speech"):
+                    speech = "no_speech"
+                else:
+                    speech = "no_words"
+        return {"device_id":row["device"],"recording_id":row["recording"],"timestamp":timestamp,
+                "boot":boot,"recording_number":number,"speech":speech,"partial":partial,
+                "upload_received":row["received"],"upload_expected":row["expected"],
+                "time_uncertain":row["recorded"] is None,"seconds":row["seconds"],
+                "bookmarks":bookmarks[:limit],"state":state,
                 "playable":bool(row["done_revision"]==row["revision"] and row["result_path"] and row["audio_pruned"] is None),
                 "tag":json.loads(row["annotation"] or "{}").get("tag",""),
                 "error":row["last_error"],"pruned":row["audio_pruned"] is not None}
@@ -246,7 +265,11 @@ class DayIndex:
     def page(self, device, page, size):
         self.ensure()
         query = """SELECT s.*, r.revision,r.done_revision,r.result_path,r.result_engine,r.last_error,
-                   p.purged AS audio_pruned,a.payload AS annotation FROM session s
+                   p.purged AS audio_pruned,a.payload AS annotation,
+                   CASE WHEN s.trusted THEN s.started END AS recorded,
+                   (SELECT COUNT(*) FROM intake.segments c WHERE c.device_id=s.device AND c.recording_id=s.recording) AS received,
+                   (SELECT MAX(c.recording_end_seq)+1 FROM intake.segments c WHERE c.device_id=s.device AND c.recording_id=s.recording) AS expected
+                   FROM session s
                    JOIN intake.recordings r ON r.device_id=s.device AND r.recording_id=s.recording
                    LEFT JOIN intake.pruned_audio p ON p.device_id=s.device AND p.recording_id=s.recording
                    LEFT JOIN intake.recording_annotations a ON a.device_id=s.device AND a.recording_id=s.recording
@@ -257,9 +280,10 @@ class DayIndex:
             query += " AND s.device=?"
             args = (device,)
         with self.connect() as db:
-            rows = db.execute(query+" ORDER BY started DESC,s.device,s.recording LIMIT ? OFFSET ?",
-                              (*args,size+1,(page-1)*size)).fetchall()
-            return [self.recording(db,row,limit=40) for row in rows[:size]], len(rows)>size
+            rows = recorded_order(db.execute(query,args))
+            lower, upper = (page-1)*size, page*size
+            return [self.recording(db,row,limit=40,boot=boot,number=number,timestamp=stamp)
+                    for row,boot,number,stamp in rows[lower:upper]], len(rows)>upper
 
     def day(self, device, day):
         self.ensure()
@@ -494,6 +518,8 @@ def purge_recording(store, device, recording):
                 connection.execute("INSERT OR IGNORE INTO deleted_recordings(device_id,recording_id) VALUES (?,?)", key)
                 connection.execute("DELETE FROM recording_annotations WHERE device_id=? AND recording_id=?", key)
                 connection.execute("DELETE FROM moment_reviews WHERE device_id=? AND recording_id=?", key)
+                connection.execute("""DELETE FROM segment_speech WHERE receipt_id IN
+                    (SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?)""", key)
             try:
                 purge_sources(store.root, device, recording)
                 for receipt in receipts:
@@ -821,6 +847,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 "speaker_feedback_stale": stale_feedback,
                 "capture_warnings": warnings,
                 "gaps":artifact.get("gaps", []),
+                "speech_gaps":artifact.get("speech_gaps", []),
                 "recording":{"seconds":session[0] if session else 0,"bookmarks":bookmarks,
                              "playable":bool(row["result_path"] and row["done_revision"]==row["revision"] and not pruned)}}
 
@@ -905,6 +932,8 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 raise Rejected(404, "RECORDING_NOT_FOUND", "Recording not found")
             if connection.execute("SELECT 1 FROM pruned_audio WHERE device_id=? AND recording_id=?",(device,recording)).fetchone():
                 raise Rejected(410, "AUDIO_PRUNED", "Audio expired under the local retention policy")
+            connection.execute("""DELETE FROM segment_speech WHERE receipt_id IN
+                (SELECT receipt_id FROM segments WHERE device_id=? AND recording_id=?)""", (device, recording))
             connection.execute(
                 """UPDATE recordings SET work_epoch=work_epoch+1,done_revision=0,retry_after=0,last_error=NULL
                    WHERE device_id=? AND recording_id=?""", (device, recording)
@@ -961,4 +990,3 @@ if __name__ == "__main__":
                if args.hermes_task_adapter else None)
     uvicorn.run(create_app(args.data_dir, args.port, args.intake_url, args.intake_ca, args.remote_origin, adapter), host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
-

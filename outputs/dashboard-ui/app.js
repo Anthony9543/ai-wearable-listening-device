@@ -118,6 +118,9 @@ function overview(device) {
     +'<div class="details"><span>Recording <strong>'+escape(!s?'Unknown':s.recording_enabled?(s.recording_active?'On · capturing':'On · ready'):'Off')+'</strong></span><span>Charging <strong>'+charge+'</strong></span><span>Firmware <strong>'+escape(s?.firmware_version)+'</strong></span><span>Last seen <strong>'+escape(stamp(device?.seen_at))+'</strong></span>'
     +'<span id="effective-tx"></span><span id="last-reset" hidden></span></div></section>'
     +'<section class="panel">'+header('Sync & worker','sync',badge(workerLabel,worker.state==='running'?'good':worker.state==='paused'?'warn':''))
+    +(s?.drain_total!=null?'<p class="hint">'+count(s.drain_processed)+' of '+count(s.drain_total)+
+        ' chunks processed · '+count(s.speech_processed)+' likely speech processed · '+
+        count(s.speech_pending)+' likely speech pending</p>':'')
     +'<div class="sync-values"><span><strong>'+count(s?.queue_count)+'</strong> on device</span><span><strong>'+count(device?.today)+'</strong> uploaded today</span><span>Last upload <strong>'+escape(clock(device?.last_upload))+'</strong></span></div>'
     +'<div class="failures"><p class="hint" id="rejected-count" hidden></p>'
     +(issues||'<p class="hint">No recent upload failures</p>')+purges+'</div><div class="settings-foot"><button id="worker-control">'+(worker.paused?'Resume worker':'Pause worker')+'</button></div></section></div>'+reviewOverview(device);
@@ -126,17 +129,18 @@ function recordings() {
   let lastDay;
   let rows = '';
   for (const rec of data.recordings.filter(r=>r.device_id===selected)) {
-    const day = dates.format(new Date(rec.timestamp*1000));
+    const day = rec.timestamp==null?'Date unknown':dates.format(new Date(rec.timestamp*1000));
     if (lastDay!==day) rows += '<div class="day-title">'+escape(day)+'</div>';
     lastDay = day;
     const audio = keyPath(rec.device_id,rec.recording_id)+'/audio';
-    const label = {'faster-whisper':'Transcribed',stub:'Stub',queued:'Queued',failed:'Failed'}[rec.state] || 'Queued';
+    const speechLabel = {words:'Words transcribed',no_speech:'No speech detected',no_words:'No words transcribed'}[rec.speech];
+    const label = rec.upload_expected > rec.upload_received && rec.state==='queued' ? 'Uploading '+rec.upload_received+'/'+rec.upload_expected : {'faster-whisper':rec.partial?'Partial transcript':'Transcribed',stub:'Stub',queued:'Queued',failed:'Failed'}[rec.state] || 'Queued';
     const marks = rec.bookmarks.map(t=>'<button data-mark="'+t+'" '+(rec.playable?'':'disabled')+' title="Seek to bookmark">'+duration(t)+'</button>').join('');
-    rows += '<article class="track" data-recording="'+escape(rec.recording_id)+'"><div><strong>'+escape(rec.recording_id)+'</strong><small title="'+escape(new Date(rec.timestamp*1000).toLocaleString())+'">'+escape(clock(rec.timestamp))+(rec.time_uncertain?' · upload time':'')+'</small>'+(rec.tag?'<small class="review-tag">'+escape(rec.tag)+'</small>':'')+'</div><span class="metric">'+lengthLabel(rec.seconds)+'</span>'
-      +badge(label,rec.state==='faster-whisper'?'good':rec.state==='failed'?'error':rec.state==='queued'?'warn':'')+
+    rows += '<article class="track" data-recording="'+escape(rec.recording_id)+'"><div title="'+escape(rec.recording_id)+'"><strong>'+escape((rec.timestamp==null?'Time unknown':clock(rec.timestamp))+' · '+lengthLabel(rec.seconds)+(rec.boot!=null?' · boot '+rec.boot+' #'+rec.recording_number:''))+'</strong>'+(rec.time_uncertain?'<small>Time approximate</small>':'')+(rec.tag?'<small class="review-tag">'+escape(rec.tag)+'</small>':'')+'</div><span class="metric">'+lengthLabel(rec.seconds)+'</span>'
+      +'<div>'+badge(label,rec.state==='failed'?'error':rec.state==='queued'?'warn':'')+(speechLabel?badge(speechLabel,rec.speech==='words'?'good':''):'')+'</div>'+
       '<div class="marks" aria-label="Bookmarks">'+(marks||'<small>No bookmarks</small>')+'</div>'+
       (rec.playable?'<audio controls preload="none" src="'+escape(audio)+'" aria-label="Play '+escape(rec.recording_id)+'"></audio>':'<small>'+(rec.pruned?'Audio expired':'WAV pending')+'</small>')+
-      '<div class="row-actions"><button data-transcript="'+escape(rec.recording_id)+'">Review</button><button '+(rec.pruned?'disabled ':'')+'data-rerun="'+escape(rec.recording_id)+'">Re-run</button><button class="danger" data-delete="'+escape(rec.recording_id)+'">Delete</button></div></article>';
+      '<div class="row-actions"><button data-transcript="'+escape(rec.recording_id)+'">Review</button><button '+(rec.pruned?'disabled ':'')+'data-rerun="'+escape(rec.recording_id)+'">Re-run speech filter</button><button class="danger" data-delete="'+escape(rec.recording_id)+'">Delete</button></div></article>';
   }
   return '<section class="panel list">'+header('All recordings','layers')+(rows||'<p class="empty">No recordings on this page.</p>')+
     '<div class="pager"><button id="prev-recordings" '+(page<=1?'disabled':'')+'>Previous</button><span>Page '+count(page)+'</span>'+
@@ -159,7 +163,7 @@ function settings(device) {
     +field('segment_seconds','Chunk length (seconds)',numeric('segment_seconds',15,300,d.revision?d.segment_seconds:''),v=>v+' s',
       d.revision?'':'Choose a length for the first saved revision. Production 1.3.0 defaults to 60 seconds.')
     +field('led_brightness','LED brightness (%)',numeric('led_brightness',0,100),v=>v?v+'%':'Off','0 turns the LED off, including fault indications.')
-    +field('voice_sensitivity','Voice sensitivity',numeric('voice_sensitivity',0,100),String,'Reserved for future voice detection.')
+    +field('voice_sensitivity','Voice sensitivity',numeric('voice_sensitivity',0,100),String,'Higher values admit quieter speech. Applied per capture settings revision.')
     +'</div><div class="settings-foot"><button type="submit" class="primary">Queue settings</button><span class="hint">Applies after the device drains its upload queue.</span></div></form>';
 }
 function viewName() {
@@ -452,7 +456,7 @@ const speakerLabel = span => '<strong class="'+speakerTone(span)+'"'+
 async function openTranscript(recording, offset=0, play=false, citation=null, device=selected) {
   const dialog=byId('transcript-dialog'), detail=byId('transcript-detail');
   const query=citation?'?citation='+encodeURIComponent(citation):'';
-  const {annotation,spans,gaps=[],capture_warnings=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript'+query);
+  const {annotation,spans,gaps=[],speech_gaps=[],capture_warnings=[],recording:rec,speaker_feedback_stale}=await api(keyPath(device,recording)+'/transcript'+query);
   if(citation&&!rec?.playable)throw new Error('Source audio unavailable');
   const speakers=[...new Set(spans.map(s=>s.id))];
   const marks=rec?.bookmarks||[];
@@ -473,6 +477,9 @@ async function openTranscript(recording, offset=0, play=false, citation=null, de
       if(chunk.segment_seconds!=null&&chunk.segment_seconds!==60)facts.push(chunk.segment_seconds+' s configured length');
       return '<li>Chunk '+count(chunk.segment_seq+1)+' · '+escape(facts.join(' · '))+'</li>';
     }).join('')+'</ul></details>':'')+
+    (speech_gaps.length?'<details class="transcript-edit"><summary>No speech detected</summary><ul>'+speech_gaps.map(([start,end])=>
+      '<li><button data-time="'+Number(start)+'">'+escape(stampTime(start))+'</button> · '+escape(lengthLabel(end-start))+' no speech</li>'
+    ).join('')+'</ul></details>':'')+
     (gaps.length?'<div class="empty"><strong>Some audio segments are missing.</strong><ul>'+gaps.map(gap=>
       '<li>At '+escape(stampTime(gap.audio_offset_s))+': missing segment '+escape(gap.first_missing_seq)+
       (gap.first_missing_seq===gap.last_missing_seq?'':'–'+escape(gap.last_missing_seq))+'</li>').join('')+'</ul></div>':'')+

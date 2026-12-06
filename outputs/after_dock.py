@@ -172,14 +172,19 @@ def run_pass(root, model, since, extract=generate, complete=generate_window):
         target.commit()
         for device, recording, revision, artifact in rows:
             key = device, recording, revision, artifact
+            clock_evidence = source.execute('''SELECT MAX(time_offset_ms), MIN(time_offset_ms)
+                FROM segments WHERE device_id=? AND recording_id=?''', key[:2]).fetchone()
+            clock_key = json.dumps(clock_evidence) if clock_evidence[0] is not None else ""
+
             failure = target.execute("""SELECT attempts,retry_at FROM review_failures
                 WHERE device=? AND recording=? AND revision=? ORDER BY attempts DESC,retry_at DESC LIMIT 1""",
                 key[:3]).fetchone()
             if failure and (failure[0] > len(RETRY_DELAYS) or failure[1] > time.time()):
                 continue
             if target.execute("""SELECT 1 FROM reviews WHERE device=? AND recording=? AND revision=? AND artifact=?
-                              AND json_extract(payload,'$.evidence_version')=?""",
-                              (*key, EVIDENCE_VERSION)).fetchone():
+                              AND json_extract(payload,'$.evidence_version')=?
+                              AND COALESCE(json_extract(payload,'$.clock_key'),'')=?""",
+                              (*key, EVIDENCE_VERSION, clock_key)).fetchone():
                 continue
             try:
                 path = (root / artifact).resolve()
@@ -208,7 +213,7 @@ def run_pass(root, model, since, extract=generate, complete=generate_window):
                         (device, recording, revision, artifact)).fetchone():
                         target.execute("INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,?)", (
                             device, recording, revision, artifact,
-                            json.dumps({**review, "evidence_version": EVIDENCE_VERSION}, ensure_ascii=False)))
+                            json.dumps({**review, "evidence_version": EVIDENCE_VERSION, "clock_key": clock_key}, ensure_ascii=False)))
                         target.execute("DELETE FROM review_failures WHERE device=? AND recording=?", key[:2])
             except OSError:
                 LOG.info("Recording review save postponed while recordings are being edited")

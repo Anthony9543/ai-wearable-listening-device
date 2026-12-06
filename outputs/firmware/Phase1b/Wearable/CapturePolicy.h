@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace CapturePolicy {
@@ -14,6 +16,35 @@ constexpr bool dockConfirmed(bool signal, uint32_t now, uint32_t activeSince, ui
 
 constexpr bool releaseConfirmed(bool released, uint32_t now, uint32_t since, uint32_t delay) {
   return released && now - since >= delay;
+}
+
+constexpr bool readyCaptureEntry(bool captureName, bool finalized, bool allowed) {
+  return captureName && finalized && allowed;
+}
+
+template <typename Queue, typename Group, typename Chronological, typename Prepare>
+unsigned orderDrainQueue(Queue &queue, Group group, Chronological before, Prepare prepare) {
+  std::sort(queue.begin(), queue.end(), before);
+  unsigned skipped = 0;
+  for (size_t first = 0; first < queue.size();) {
+    size_t end = first + 1;
+    while (end < queue.size() && group(queue[first]) == group(queue[end])) ++end;
+    if (prepare(first,end)) first = end;
+    else {
+      queue.erase(queue.begin()+first,queue.begin()+end);
+      ++skipped;
+    }
+  }
+  std::sort(queue.begin(), queue.end(), [&](const auto &a, const auto &b) {
+    if (a.speechRecording != b.speechRecording) return a.speechRecording;
+    if (a.speechRecording && group(a) != group(b)) return before(b,a);
+    return before(a,b);
+  });
+  return skipped;
+}
+
+constexpr bool retryReusedSocket(bool reused, bool acknowledged, bool terminal, bool docked) {
+  return reused && !acknowledged && !terminal && docked;
 }
 
 constexpr bool validSeal(bool parsed, uint64_t persisted, uint64_t highest) {

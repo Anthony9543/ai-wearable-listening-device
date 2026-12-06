@@ -454,7 +454,8 @@ bool uploadSegment(const String &base, const String &sidecar, JsonDocument &meta
       transferUs = esp_timer_get_time() - transferStart;
       if (!acknowledged || !reuse || !dockPresent()) closeUploadConnection();
     }
-    if (acknowledged || !reusing || terminalError || !dockPresent() || fseek(pcm, 0, SEEK_SET) != 0) break;
+    if (!CapturePolicy::retryReusedSocket(reusing, acknowledged, terminalError != nullptr, dockPresent()) ||
+        fseek(pcm, 0, SEEK_SET) != 0) break;
     pcmSent = 0;
     }
   } else {

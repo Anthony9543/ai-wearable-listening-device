@@ -102,6 +102,8 @@ class DayIndex:
         self.store = store
         self.path = store.root / "dashboard-days.sqlite3"
         self.lock = Lock()
+        self.order_version = None
+        self.orders = {}
         with self.connect() as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -119,6 +121,8 @@ class DayIndex:
                 CREATE TABLE IF NOT EXISTS checkpoint (
                     id INTEGER PRIMARY KEY CHECK(id=1), inode TEXT, source_id INTEGER);
                 CREATE TABLE IF NOT EXISTS retry (source_id INTEGER PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS order_version (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER);
+                INSERT OR IGNORE INTO order_version VALUES(1,0);
                 DROP TABLE IF EXISTS identity;
             """)
 
@@ -163,7 +167,7 @@ class DayIndex:
                     pending.append((row["source_id"],))
                     continue
                 captured = row['recorded_start_wall']
-                if captured is None and meta.get("time_confidence") == "synced" and meta.get("start_time"):
+                if captured is None and meta.get("boot_ms") is None and meta.get("time_confidence") == "synced" and meta.get("start_time"):
                     try:
                         captured = datetime.fromisoformat(meta["start_time"]).timestamp()
                     except ValueError:
@@ -179,13 +183,16 @@ class DayIndex:
                 db.execute("INSERT OR REPLACE INTO checkpoint VALUES (1,?,?)",(identity,head))
             for key in changed:
                 self.reflow(db,key)
+            if changed or not current:
+                db.execute("UPDATE order_version SET version=version+1 WHERE id=1")
             self.prune_deleted(db)
 
     @staticmethod
     def prune_deleted(db):
         deleted = "SELECT device_id,recording_id FROM intake.deleted_recordings"
         db.execute("DELETE FROM span WHERE (device,recording) IN ("+deleted+")")
-        db.execute("DELETE FROM session WHERE (device,recording) IN ("+deleted+")")
+        if db.execute("DELETE FROM session WHERE (device,recording) IN ("+deleted+")").rowcount:
+            db.execute("UPDATE order_version SET version=version+1 WHERE id=1")
         db.execute("""DELETE FROM retry WHERE EXISTS (
             SELECT 1 FROM intake.segments s JOIN intake.deleted_recordings d USING(device_id,recording_id)
             WHERE s.rowid=retry.source_id)""")
@@ -242,7 +249,7 @@ class DayIndex:
                      for mark in json.loads(part["marks"])]
         state = recording_state(row)
         speech, partial = None, False
-        if state == "faster-whisper" and row["result_path"]:
+        if state in ("faster-whisper","speech-preview") and row["result_path"]:
             result = sidecar(self.store.root / row["result_path"])
             partial = bool(result.get("partial"))
             utterances = result.get("utterances")
@@ -279,11 +286,29 @@ class DayIndex:
         if device is not None:
             query += " AND s.device=?"
             args = (device,)
-        with self.connect() as db:
-            rows = recorded_order(db.execute(query,args))
+        with self.lock, self.connect() as db:
+            version = db.execute("SELECT version FROM order_version WHERE id=1").fetchone()[0]
+            if version != self.order_version:
+                self.orders.clear()
+                self.order_version = version
+            if device not in self.orders:
+                order_query = """SELECT device,recording,CASE WHEN trusted THEN started END AS recorded
+                    FROM session""" + (" WHERE device=?" if device is not None else "")
+                self.orders[device] = [
+                    ((row["device"],row["recording"]),boot,number,stamp)
+                    for row,boot,number,stamp in recorded_order(db.execute(order_query,args))
+                ]
+            order = self.orders[device]
             lower, upper = (page-1)*size, page*size
-            return [self.recording(db,row,limit=40,boot=boot,number=number,timestamp=stamp)
-                    for row,boot,number,stamp in rows[lower:upper]], len(rows)>upper
+            selection = order[lower:upper]
+            if not selection:
+                return [], False
+            slots = ",".join("(?,?)" for _ in selection)
+            keys = tuple(value for pair, *_ in selection for value in pair)
+            rows = {(row["device"],row["recording"]):row for row in db.execute(
+                query+f" AND (s.device,s.recording) IN (VALUES {slots})",(*args,*keys))}
+            return [self.recording(db,rows[key],limit=40,boot=boot,number=number,timestamp=stamp)
+                    for key,boot,number,stamp in selection if key in rows], len(order)>upper
 
     def day(self, device, day):
         self.ensure()

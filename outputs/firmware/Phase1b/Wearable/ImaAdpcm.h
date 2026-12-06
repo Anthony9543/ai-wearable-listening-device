@@ -30,6 +30,30 @@ inline unsigned intactSamples(const uint8_t *header, size_t wireRemaining, size_
   return count && count <= samplesRemaining && encodedBytes(count) <= wireRemaining ? count : 0;
 }
 
+struct Prefix {
+  size_t wireBytes;
+  size_t samples;
+  bool readable;
+};
+
+template <typename Read>
+Prefix intactPrefix(size_t fileBytes, size_t sampleLimit, Read read) {
+  Prefix result{0,0,true};
+  while (fileBytes - result.wireBytes >= headerBytes) {
+    uint8_t header[headerBytes];
+    if (!read(result.wireBytes, header)) {
+      result.readable = false;
+      break;
+    }
+    const unsigned count = intactSamples(header, fileBytes-result.wireBytes, sampleLimit-result.samples);
+    if (!count) break;
+    result.wireBytes += encodedBytes(count);
+    result.samples += count;
+  }
+  result.readable = result.readable && (!fileBytes || result.wireBytes);
+  return result;
+}
+
 inline size_t encode(const int16_t *pcm, unsigned samples, uint8_t *output, int &index) {
   if (!samples || samples > blockSamples || index < 0 || index > 88) return 0;
   int predictor = pcm[0];

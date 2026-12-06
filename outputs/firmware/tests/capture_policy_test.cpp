@@ -1,6 +1,8 @@
 #include "../Phase1b/Wearable/CapturePolicy.h"
 
 #include <cassert>
+#include <vector>
+#include <utility>
 
 int main() {
   using namespace CapturePolicy;
@@ -71,6 +73,25 @@ int main() {
   transfer.statusAttempted(9102);
   assert(!transfer.statusDue(69101));
   assert(transfer.statusDue(69102));
+
+  struct Entry { int recording, seq; bool speechRecording; };
+  std::vector<Entry> queue;
+  for (const auto item : {Entry{3,1,true}, Entry{1,1,false}, Entry{2,0,true}, Entry{3,0,true}, Entry{1,0,false}}) {
+    if (readyCaptureEntry(true,true,true)) queue.push_back(item);
+  }
+  assert(!readyCaptureEntry(true,false,true));  // A failed .open is absent; siblings stay.
+  const auto group = [](const Entry &item) { return item.recording; };
+  const auto before = [](const Entry &a,const Entry &b) {
+    return std::pair(a.recording,a.seq) < std::pair(b.recording,b.seq);
+  };
+  const unsigned skipped = orderDrainQueue(queue,group,before,[&](size_t first,size_t) {
+    return validSeal(queue[first].recording!=2,1,1);
+  });
+  assert(skipped==1 && queue.size()==4 && queue[0].recording==3 && queue[0].seq==0 &&
+         queue[1].recording==3 && queue[1].seq==1 && queue[2].recording==1);
+  assert(retryReusedSocket(true,false,false,true));
+  assert(!retryReusedSocket(false,false,false,true));
+  assert(!retryReusedSocket(true,false,true,true));
 
   BatteryGuard battery;
   battery.sample(3350);

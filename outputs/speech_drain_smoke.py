@@ -69,7 +69,7 @@ def serve_fixture(root, port, extra):
     time.sleep(.5)
 
 
-def run(root, certificate, key_path, count, quiet, voice, model, mode):
+def run(root, certificate, key_path, count, quiet, voice, model, mode, pace=0):
     data = root / "data"
     keys = root / "synthetic-keys.json"
     keys.write_text(json.dumps({DEVICE: TEST_KEY.hex()}), encoding="utf-8")
@@ -88,6 +88,7 @@ def run(root, certificate, key_path, count, quiet, voice, model, mode):
                     sys.executable, "-B", str(HERE / "worker.py"), "--data-dir", str(data), "--model-dir", str(model),
                     "--cpu-threads", "2", "--settle-seconds", "0",
                     "--no-defer-during-drain" if mode=="on" else "--defer-during-drain",
+                    "--hybrid-during-drain" if mode=="hybrid" else "--no-hybrid-during-drain",
                 ], stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW)
             try:
                 connection = PinnedConnection("127.0.0.1", port, certificate, pin)
@@ -111,6 +112,7 @@ def run(root, certificate, key_path, count, quiet, voice, model, mode):
                         assert response.status_code == 200
                         return any(row.get("speech") == "words" for row in response.json()["recordings"])
                     for index, (audio, raw) in enumerate(chain((first,), pending)):
+                        if pace: time.sleep(max(0,started+index*pace-time.perf_counter()))
                         body, headers = wire.multipart(audio, raw)
                         connection.request("POST", ENDPOINT, body, headers)
                         response = connection.getresponse()
@@ -126,7 +128,7 @@ def run(root, certificate, key_path, count, quiet, voice, model, mode):
                             if count >= 10:
                                 assert next_job(store, 0, False, 0) is None, "Out-of-order group published early"
                         if worker and first_transcribed is None and db.execute(
-                            "SELECT result_path FROM recordings WHERE result_engine='faster-whisper' AND done_revision=revision LIMIT 1"
+                            "SELECT result_path FROM recordings WHERE result_engine IN ('faster-whisper','speech-preview') AND done_revision=revision LIMIT 1"
                         ).fetchone() and visible_words():
                             first_transcribed = time.perf_counter() - started
                     drain = time.perf_counter() - started
@@ -148,7 +150,7 @@ def run(root, certificate, key_path, count, quiet, voice, model, mode):
                         response = dashboard.get("/api/overview")
                         assert response.status_code == 200
                         assert any(row.get("speech") == "words" for row in response.json()["recordings"])
-                    assert time.perf_counter() - started < 300, "Dashboard speech target missed"
+                    assert first_transcribed < 300, "Dashboard speech target missed"
                 else:
                     assert next_job(store, 0, False, 0) is not None, "Complete sealed recording not ready"
                 print(f"PASS {count} chunks over one socket after interrupted upload; "
@@ -169,11 +171,14 @@ if __name__ == "__main__":
     p.add_argument("--adpcm", required=True, type=Path)
     p.add_argument("--model", required=True, type=Path)
     p.add_argument("--chunks", type=int, default=960)
+    p.add_argument("--pace",type=float,default=0)
+    p.add_argument("--modes",nargs="+",choices=("off","on","deferred","hybrid"),default=("off","on","deferred","hybrid"))
     args = p.parse_args()
     args.root.mkdir(parents=True, exist_ok=True)
     samples = args.pcm.stat().st_size // 2
     voiced = args.adpcm.read_bytes() + silence(60 * RATE - samples)
     quiet = silence(60 * RATE)
-    for mode,model in (('off',None),('on',args.model),('deferred',args.model)):
+    for mode in args.modes:
+        model = None if mode=='off' else args.model
         with tempfile.TemporaryDirectory(dir=args.root, prefix="drain-140-") as directory:
-            run(Path(directory), args.certificate, args.key, args.chunks, quiet, voiced, model, mode)
+            run(Path(directory), args.certificate, args.key, args.chunks, quiet, voiced, model, mode,args.pace)

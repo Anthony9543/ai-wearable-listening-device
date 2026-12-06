@@ -44,7 +44,7 @@ def single_worker(path):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def next_job(store, settle, real_model, queue_grace=120):
+def next_job(store, settle, real_model, queue_grace=120, preview=False):
     now = time.time()
     with store.connect() as connection:
         connection.execute("BEGIN")
@@ -52,12 +52,18 @@ def next_job(store, settle, real_model, queue_grace=120):
         job = connection.execute(
             """SELECT r.device_id, r.recording_id, r.revision, r.work_epoch FROM recordings AS r
                LEFT JOIN device_status d ON d.device_id=r.device_id
-               WHERE (r.revision > r.done_revision OR (? AND r.result_engine = 'stub'))
+               WHERE (r.revision > r.done_revision OR (? AND r.result_engine IN ('stub','speech-preview')))
                  AND (SELECT paused FROM worker_control WHERE id=1)=0
                  AND NOT EXISTS (SELECT 1 FROM deleted_recordings d
                      WHERE d.device_id=r.device_id AND d.recording_id=r.recording_id)
                  AND NOT EXISTS (SELECT 1 FROM pruned_audio p
                      WHERE p.device_id=r.device_id AND p.recording_id=r.recording_id)
+                 AND (NOT ? OR (EXISTS (
+                      SELECT 1 FROM segments s JOIN segment_speech v USING(receipt_id)
+                      WHERE s.device_id=r.device_id AND s.recording_id=r.recording_id AND s.speech_score>=5
+                        AND v.utterances<>'[]') AND NOT EXISTS (
+                      SELECT 1 FROM segments s WHERE s.device_id=r.device_id AND s.recording_id=r.recording_id
+                        AND s.speech_score>=5 AND NOT EXISTS(SELECT 1 FROM segment_speech v WHERE v.receipt_id=s.receipt_id))))
                  AND r.changed_at <= ? AND r.retry_after <= ?
                  AND (NOT EXISTS (SELECT 1 FROM segments s WHERE s.device_id=r.device_id
                        AND s.recording_id=r.recording_id AND s.recording_end_seq IS NOT NULL)
@@ -74,12 +80,12 @@ def next_job(store, settle, real_model, queue_grace=120):
                  AND (r.changed_at<=? OR r.revision - 1 = (SELECT MAX(s.segment_seq) FROM segments AS s
                      WHERE s.device_id = r.device_id AND s.recording_id = r.recording_id))
                ORDER BY r.changed_at, r.device_id, r.recording_id LIMIT 1""",
-            (real_model, now - settle, now, now - queue_grace, now - queue_grace, now - queue_grace),
+            (real_model and not preview, preview, now - settle, now, now - queue_grace, now - queue_grace, now - queue_grace),
         ).fetchone()
         if job is None:
             return None
         segments = connection.execute(
-            """SELECT receipt_id, segment_seq, pcm_bytes, complete, recording_end_seq FROM segments
+            """SELECT receipt_id, segment_seq, pcm_bytes, complete, recording_end_seq, speech_score FROM segments
                WHERE device_id = ? AND recording_id = ? ORDER BY segment_seq""",
             (job["device_id"], job["recording_id"]),
         ).fetchall()
@@ -163,15 +169,16 @@ def analyze_segment(store, device, receipt, model, vad):
         return db.execute("SELECT * FROM segment_speech WHERE receipt_id=?", (receipt,)).fetchone()
 
 
-def next_analysis(store):
+def next_analysis(store, priority_only=False):
     with store.connect() as db:
         return db.execute('''SELECT s.device_id,s.receipt_id FROM segments s JOIN recordings r USING(device_id,recording_id)
-            WHERE (r.revision>r.done_revision OR r.result_engine='stub') AND r.retry_after<=?
+            WHERE (r.revision>r.done_revision OR r.result_engine IN ('stub','speech-preview')) AND r.retry_after<=?
+              AND (NOT ? OR s.speech_score>=5)
               AND (SELECT paused FROM worker_control WHERE id=1)=0
               AND NOT EXISTS (SELECT 1 FROM segment_speech v WHERE v.receipt_id=s.receipt_id)
               AND NOT EXISTS (SELECT 1 FROM deleted_recordings d WHERE d.device_id=s.device_id AND d.recording_id=s.recording_id)
               AND NOT EXISTS (SELECT 1 FROM pruned_audio p WHERE p.device_id=s.device_id AND p.recording_id=s.recording_id)
-            ORDER BY s.ingested_at,s.segment_seq LIMIT 1''', (time.time(),)).fetchone()
+            ORDER BY s.ingested_at,s.segment_seq LIMIT 1''', (time.time(),priority_only)).fetchone()
 
 
 def label_transcript(transcript, wav_path, labeler):
@@ -195,13 +202,13 @@ def label_transcript(transcript, wav_path, labeler):
     return transcript
 
 
-def process(store, job, segments, model, labeler=None, rules=None, vad=None):
+def process(store, job, segments, model, labeler=None, rules=None, vad=None, preview=False):
     device, recording, revision, epoch = tuple(job)
     folder = store.root / "processed" / stable_id(device, recording)
     folder.mkdir(parents=True, exist_ok=True)
     prefix = f"r{revision}" if epoch == 0 else f"r{revision}-run{epoch}"
     wav = folder / f"{prefix}.wav"
-    engine = "stub" if model is None else "faster-whisper"
+    engine = "stub" if model is None else "speech-preview" if preview else "faster-whisper"
     artifact = folder / f"{prefix}.{engine}.json"
     stitch(store, segments, wav)
     if labeler is not None and model is not None and labeler.adapt_confirmed_speaker:
@@ -209,7 +216,11 @@ def process(store, job, segments, model, labeler=None, rules=None, vad=None):
     if model is None:
         transcript = {"engine": "stub", "language": None, "utterances": []}
     else:
-        analyses = [analyze_segment(store, device, row["receipt_id"], model, vad or {}) for row in segments]
+        unavailable = dict(vad_decision="error", language=None, utterances="[]")
+        analyses = [
+            unavailable if preview and (row["speech_score"] or 0) < 5 else
+            analyze_segment(store, device, row["receipt_id"], model, vad or {}) for row in segments
+        ]
         transcript = label_transcript(assemble(segments, analyses), wav, labeler)
     if labeler is not None and labeler.feedback_hash is not None:
         transcript["speaker_feedback_hash"] = labeler.feedback_hash
@@ -220,7 +231,7 @@ def process(store, job, segments, model, labeler=None, rules=None, vad=None):
         "trust": "untrusted_observation",
         "device_id": device, "recording_id": recording, "revision": revision,
         "truncated_final": not segments[-1]["complete"],
-        "gaps": gaps, "partial": bool(gaps),
+        "gaps": gaps, "partial": bool(gaps), "provisional": preview,
         "segments": [dict(row) for row in segments],
         "wav_file": wav.name, **transcript,
     }
@@ -244,11 +255,14 @@ def drain_active(store):
                                (now-90, now-5)).fetchone())
 
 
-def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None, vad=None, defer_during_drain=True):
-    if model is not None and defer_during_drain and drain_active(store):
-        return False
+def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None, vad=None, defer_during_drain=True, hybrid_model=None):
+    preview = model is not None and defer_during_drain and drain_active(store)
+    if preview:
+        if hybrid_model is None:
+            return False
+        model, labeler = hybrid_model, None
     with file_lock(store.root / "recording-edit.lock"):
-        segment = next_analysis(store) if model is not None else None
+        segment = next_analysis(store, preview) if model is not None else None
         if segment is not None:
             try:
                 analyze_segment(store, *tuple(segment), model, vad or {})
@@ -261,12 +275,12 @@ def work_once(store, settle, model, labeler=None, *, queue_grace=120, rules=None
                         (SELECT device_id,recording_id FROM segments WHERE receipt_id=?)''',
                                (time.time() + 30, type(exc).__name__, segment["receipt_id"]))
                 raise RuntimeError("Segment processing failed") from exc
-        job = next_job(store, settle, model is not None, queue_grace)
+        job = next_job(store, settle, model is not None, queue_grace, preview)
         if job is None:
             return segment is not None
         row, segments = job
         try:
-            process(store, row, segments, model, labeler, rules, vad)
+            process(store, row, segments, model, labeler, rules, vad, preview)
             LOG.info("Processed revision %d (%d segments)", row["revision"], len(segments))
         except AnalysisSuperseded:
             return True
@@ -303,6 +317,7 @@ def run_worker():
     parser.add_argument("--vad-min-total-ms", type=int, default=300)
     parser.add_argument("--vad-padding-ms", type=int, default=250)
     parser.add_argument("--defer-during-drain", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--hybrid-during-drain", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--once", action="store_true", help="Drain currently ready jobs and exit")
     args = parser.parse_args()
     if args.cpu_threads < 1 or any(not 0 <= value < float("inf") for value in (args.settle_seconds, args.queue_grace_seconds)):
@@ -337,9 +352,10 @@ def run_worker():
     store = Store(args.data_dir)
     with single_worker(store.root / "worker.lock"):
         model = load_model(args.model_dir, args.cpu_threads, args.device) if args.model_dir else None
+        hybrid = load_model(args.model_dir, 1, "cpu") if model and args.defer_during_drain and args.hybrid_during_drain else None
         while True:
             try:
-                if work_once(store, args.settle_seconds, model, labeler, queue_grace=args.queue_grace_seconds, rules=rules, vad=vad, defer_during_drain=args.defer_during_drain):
+                if work_once(store, args.settle_seconds, model, labeler, queue_grace=args.queue_grace_seconds, rules=rules, vad=vad, defer_during_drain=args.defer_during_drain, hybrid_model=hybrid):
                     continue
             except RuntimeError:
                 if args.once:

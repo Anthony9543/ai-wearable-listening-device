@@ -28,7 +28,8 @@ def seed(store, recording, amplitude):
     folder = store.root / "processed" / recording
     folder.mkdir(parents=True)
     artifact = folder / "fixture.json"
-    artifact.write_text(json.dumps({"wav_file": "fixture.wav", "utterances": [
+    artifact.write_text(json.dumps({"wav_file": "fixture.wav",
+        "speaker_turns": [{"start_s":0,"end_s":6,"cluster":0}], "utterances": [
         {**span, "speaker": "Unknown", "speaker_score": None} for span in SPANS
     ]}), encoding="utf-8")
     with wave.open(str(folder / "fixture.wav"), "wb") as wav:

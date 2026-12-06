@@ -187,23 +187,33 @@ class SpeakerLabeler:
                 if len(matches) != 1:
                     continue
                 start, end = matches[0]
-                if not MIN_TURN <= end - start <= 2.5:
+                if end - start < 1.0:
                     continue
                 if len({turn["cluster"] for turn in result.get("speaker_turns", ())
-                        if turn["start_s"] < end and turn["end_s"] > start}) > 1:
+                        if turn["start_s"] < end and turn["end_s"] > start}) != 1:
                     continue
-                if round(end * RATE) > stream.getnframes() or any(start < right and end > left
-                                                                 for left, right, _ in verified):
+                first, final = round(start * RATE), round(end * RATE)
+                if final > stream.getnframes() or first < 0 or any(
+                    start < right and end > left for left, right, _ in verified
+                ):
                     continue
-                stream.setpos(round(start * RATE))
-                audio = np.frombuffer(stream.readframes(round(end * RATE) - round(start * RATE)),
-                                      dtype="<i2").astype(np.float32) / 32768
-                try:
-                    vector = self.embedder.embedding(audio)
-                except ValueError:
-                    continue
-                if cosine(vector, self.reference) >= self.threshold - FEEDBACK_GUARD:
-                    verified.append((start, end, vector))
+                frames = final - first
+                max_window = 5 * RATE // 2
+                windows = max((frames + max_window - 1) // max_window, round(frames / (2 * RATE)))
+                for i in range(windows):
+                    left = first + i * frames // windows
+                    right = first + (i + 1) * frames // windows
+                    stream.setpos(left)
+                    audio = np.frombuffer(stream.readframes(right - left),
+                                          dtype="<i2").astype(np.float32) / 32768
+                    try:
+                        vector = self.embedder.embedding(audio)
+                    except ValueError:
+                        continue
+                    if cosine(vector, self.reference) >= self.threshold - FEEDBACK_GUARD:
+                        verified.append((left / RATE, right / RATE, vector))
+                    if len(verified) >= MAX_FEEDBACK_PER_RECORDING:
+                        break
                 if len(verified) >= MAX_FEEDBACK_PER_RECORDING:
                     break
         return [vector for _, _, vector in verified]

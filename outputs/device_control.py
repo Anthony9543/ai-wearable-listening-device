@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from capture_time import observe_offset
+from capture_time import observe_status
 from protocol import Identifier, Offset, Rejected, control_signature, unique_object
 
 STATUS = "/v1/device/status"
@@ -65,6 +65,7 @@ class DeviceStatus(DeviceEnvelope):
     last_error: Annotated[str, Field(pattern=r"^[A-Z0-9_]{1,64}$")] | None = None
     rejected_count: Offset | None = None
     unrecovered_count: Offset | None = None
+    bad_seal_groups: Offset | None = None
     terminal_recording: Identifier | None = None
     drain_kib_s: Offset | None = None
     drain_total: Offset | None = None
@@ -109,7 +110,7 @@ def save_status(store, model):
             "SELECT sent_ms,payload FROM device_status WHERE device_id=?", (model.device_id,)
         ).fetchone()
         optional = ("recorded_while_undocked", "uploading", "storage_full", "low_battery", "segment_source", "unrecovered_count", "drain_kib_s",
-                    "drain_total", "drain_processed", "speech_pending", "speech_processed", "boot_ms", "terminal_recording")
+                    "drain_total", "drain_processed", "speech_pending", "speech_processed", "boot_ms", "terminal_recording", "bad_seal_groups")
         fields = model.model_dump(exclude={key for key in optional if getattr(model, key) is None})
         if model.dock_id is None and model.dock_started_ms is None:
             del fields["dock_id"], fields["dock_started_ms"]
@@ -147,7 +148,7 @@ def save_status(store, model):
                     connection.execute("INSERT INTO dock_boundaries VALUES (?,?,?)",
                                        (model.device_id, model.dock_id, model.dock_started_ms))
         if model.boot_ms is not None:
-            observe_offset(connection, model.device_id, model.boot_id, model.sent_at_ms - model.boot_ms)
+            observe_status(connection, model.device_id, model.boot_id, model.sent_at_ms, model.boot_ms)
         connection.execute(
             """INSERT INTO device_status VALUES (?,?,?,?) ON CONFLICT(device_id)
                DO UPDATE SET sent_ms=excluded.sent_ms,seen_at=excluded.seen_at,payload=excluded.payload""",

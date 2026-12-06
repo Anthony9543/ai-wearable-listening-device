@@ -6,6 +6,8 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <vector>
+#include <cstring>
 
 int main(int argc, char **argv) {
   SpeechScore quiet, click, noise, voice;
@@ -29,6 +31,22 @@ int main(int argc, char **argv) {
   assert(!ImaAdpcm::intactSamples(junk,6,320));
   assert(!ImaAdpcm::intactSamples(valid,3,320));
   assert(!ImaAdpcm::intactSamples(valid,165,320));
+  int16_t pcm[ImaAdpcm::blockSamples]{};
+  uint8_t block[ImaAdpcm::maxBlockBytes]{};
+  int step = 0;
+  const auto intactBytes = ImaAdpcm::encode(pcm,ImaAdpcm::blockSamples,block,step);
+  for (const auto &tail : std::vector<std::vector<uint8_t>>{
+      std::vector<uint8_t>(6),std::vector<uint8_t>(6,255),{0,0,0},
+      {0,0,0,0,64,1,0,0}}) {
+    std::vector<uint8_t> stream(block,block+intactBytes);
+    stream.insert(stream.end(),tail.begin(),tail.end());
+    const auto recovered = ImaAdpcm::intactPrefix(stream.size(),640,[&](size_t offset,uint8_t *header){
+      std::memcpy(header,stream.data()+offset,ImaAdpcm::headerBytes);
+      return true;
+    });
+    assert(recovered.readable && recovered.wireBytes==intactBytes &&
+           recovered.samples==ImaAdpcm::blockSamples);
+  }
   if (argc == 1) return 0;
   int16_t scoreAudio[4096];
   for (unsigned i = 0; i < 4096; ++i) scoreAudio[i] = int16_t(2500 * std::sin(i * 0.085));

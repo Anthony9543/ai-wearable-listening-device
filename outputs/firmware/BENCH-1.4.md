@@ -1,6 +1,8 @@
-# Firmware 1.4.0 bench acceptance
+# Firmware 1.4.1 bench acceptance
 
 Deploy the matching local intake and worker after merge and database backups. Use a disposable data directory with synthetic inputs for bench acceptance. Anthony provisions and flashes the paired sketch. Keep the existing flash partitions, pairing and private Config.h.
+
+Optional firmware. The PC must run merged PR #7 or later before flashing 1.4.1. The PR #6 PC rejects the bad-seal-groups status field.
 
 ## Boot and capture
 
@@ -10,7 +12,7 @@ Select XIAO_ESP32S3 with OPI PSRAM and open Serial Monitor at 115200 baud. With 
 Reset reason: <reason>
 Ready. Continuous microphone mode.
 Capture settings: segment_seconds=60 revision=0 source=default microphone_dma_ms=2167 codec=ima_adpcm
-Firmware 1.4.0. Free heap=<bytes> PSRAM free/total=<bytes>/<bytes> SD free/total=<bytes>/<bytes> bytes
+Firmware 1.4.1. Free heap=<bytes> PSRAM free/total=<bytes>/<bytes> SD free/total=<bytes>/<bytes> bytes
 PDM running: free heap=<bytes> internal DMA free=<bytes> largest=<bytes> bytes
 ```
 

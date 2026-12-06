@@ -9,7 +9,7 @@ import sqlite3
 import time
 from datetime import datetime
 
-from capture_time import captured_fields
+from capture_time import captured_fields, reset_collided_clock
 from protocol import Rejected, parse_metadata, sha256
 
 
@@ -48,6 +48,13 @@ CREATE TABLE IF NOT EXISTS boot_observations (
     collision INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(device_id,boot_id)
 );
 CREATE TABLE IF NOT EXISTS segment_speech (
+    receipt_id TEXT PRIMARY KEY REFERENCES segments(receipt_id),
+    speech_seconds REAL, speech_ratio REAL, speech_spans TEXT NOT NULL,
+    vad_engine TEXT NOT NULL, vad_version TEXT NOT NULL, vad_decision TEXT NOT NULL,
+    utterances TEXT NOT NULL, language TEXT
+);
+CREATE TABLE IF NOT EXISTS analysis_cache_control (id INTEGER PRIMARY KEY CHECK(id=1));
+CREATE TABLE IF NOT EXISTS segment_speech_preview (
     receipt_id TEXT PRIMARY KEY REFERENCES segments(receipt_id),
     speech_seconds REAL, speech_ratio REAL, speech_spans TEXT NOT NULL,
     vad_engine TEXT NOT NULL, vad_version TEXT NOT NULL, vad_decision TEXT NOT NULL,
@@ -133,7 +140,9 @@ def confirmed_speaker_rows(db, device, excluded):
     return db.execute("""SELECT r.recording_id,r.result_path,a.payload
         FROM recording_annotations a JOIN recordings r USING(device_id,recording_id)
         WHERE r.device_id=? AND r.recording_id<>? AND r.revision=r.done_revision
-          AND r.result_engine='faster-whisper' AND json_array_length(a.payload,'$.anthony_passages')>0
+          AND r.result_engine='faster-whisper' AND (
+              json_array_length(a.payload,'$.anthony_passages')>0 OR
+              json_array_length(a.payload,'$.not_anthony_passages')>0)
           AND NOT EXISTS (SELECT 1 FROM deleted_recordings d WHERE d.device_id=r.device_id
                           AND d.recording_id=r.recording_id)
           AND NOT EXISTS (SELECT 1 FROM pruned_audio p WHERE p.device_id=r.device_id
@@ -142,8 +151,9 @@ def confirmed_speaker_rows(db, device, excluded):
 
 
 def speaker_feedback_hash(rows):
-    return stable_id('confirmation-windows-v2', *sorted((recording, artifact, sorted(
-        (p["start_s"], p["end_s"], p["text"]) for p in json.loads(payload)["anthony_passages"]
+    return stable_id('confirmation-windows-v3', *sorted((recording, artifact, tuple(
+        (kind, sorted((p["start_s"], p["end_s"], p["text"]) for p in json.loads(payload).get(kind, ())))
+        for kind in ("anthony_passages", "not_anthony_passages")
     )) for recording, artifact, payload in rows))
 
 
@@ -179,16 +189,23 @@ class Store:
     def initialize(self):
         with self.connect() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
+            old_fields = {row["name"] for row in connection.execute("PRAGMA table_info(segments)")}
             connection.executescript(SCHEMA)
             connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("INSERT OR IGNORE INTO analysis_cache_control VALUES(1)").rowcount:
+                # PR #7 did not record the origin of a cached result.
+                if "speech_score" in old_fields:
+                    connection.execute("DELETE FROM segment_speech")
             segment_fields = {row["name"] for row in connection.execute("PRAGMA table_info(segments)")}
             clock_migration = "recorded_start_wall" not in segment_fields
+            wall_migration = "synced_wall" not in segment_fields
             score_migration = "speech_score" not in segment_fields
             for table, field, definition in (
                 ("segments", "ingested_at", "REAL"),
                 ("segments", "recording_end_seq", "INTEGER"),
                 ("segments", "boot_id", "TEXT"),
                 ("segments", "speech_score", "INTEGER"),
+                ("segments", "synced_wall", "REAL"),
                 ("segments", "boot_ms", "INTEGER"),
                 ("segments", "recorded_start_wall", "REAL"),
                 ("segments", "time_source", "TEXT NOT NULL DEFAULT 'approximate'"),
@@ -210,7 +227,7 @@ class Store:
 
             connection.execute("""CREATE INDEX IF NOT EXISTS segments_boot_order
                 ON segments(device_id,boot_id,recording_id,segment_seq)""")
-            if clock_migration or score_migration:
+            if clock_migration or score_migration or wall_migration:
                 for row in connection.execute("SELECT receipt_id FROM segments").fetchall():
                     try:
                         meta = parse_metadata((self.segments / (row["receipt_id"] + ".json")).read_bytes())
@@ -220,12 +237,19 @@ class Store:
                         connection.execute("""UPDATE segments SET speech_score=?,
                             decoded_pcm_digest=CASE WHEN ?='ima_adpcm' THEN decoded_pcm_digest ELSE pcm_digest END
                             WHERE receipt_id=?""", (meta.speech_score, meta.codec, row["receipt_id"]))
+                    captured = datetime.fromisoformat(meta.start_time).timestamp() if meta.time_confidence == "synced" else None
+                    if wall_migration and captured is not None:
+                        connection.execute("UPDATE segments SET synced_wall=? WHERE receipt_id=?",(captured,row["receipt_id"]))
                     if clock_migration:
-                        captured = datetime.fromisoformat(meta.start_time).timestamp() if meta.time_confidence == "synced" else None
                         wall, source, offset = captured_fields(connection, meta, captured)
                         connection.execute("""UPDATE segments SET boot_id=?,boot_ms=?,recorded_start_wall=?,
                             time_source=?,time_offset_ms=? WHERE receipt_id=?""",
                             (meta.boot_id, meta.boot_ms, wall, source, offset, row["receipt_id"]))
+                if wall_migration:
+                    for device, boot in connection.execute(
+                        "SELECT device_id,boot_id FROM boot_observations WHERE collision=1"
+                    ).fetchall():
+                        reset_collided_clock(connection, device, boot)
 
     @contextmanager
     def connect(self):
@@ -302,10 +326,10 @@ class Store:
                 wall, source, offset = captured_fields(connection, metadata, synced_at)
                 connection.execute(
                     """INSERT INTO segments(device_id, recording_id, segment_seq, receipt_id, pcm_digest,
-                       metadata_digest, pcm_bytes, complete, ingested_at, recording_end_seq,boot_id,boot_ms,recorded_start_wall,time_source,time_offset_ms,decoded_pcm_digest,speech_score)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       metadata_digest, pcm_bytes, complete, ingested_at, recording_end_seq,boot_id,boot_ms,recorded_start_wall,time_source,time_offset_ms,decoded_pcm_digest,speech_score,synced_wall)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (*key, receipt, metadata.sha256, metadata_digest, len(audio), metadata.complete, time.time(), metadata.recording_end_seq,
-                     metadata.boot_id, metadata.boot_ms, wall, source, offset, sha256(audio),metadata.speech_score)
+                     metadata.boot_id, metadata.boot_ms, wall, source, offset, sha256(audio),metadata.speech_score,synced_at)
                 )
         return {
             "status": "stored", "receipt_id": receipt, "device_id": metadata.device_id,

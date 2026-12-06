@@ -22,6 +22,7 @@ MIN_CONFIRMED_EXAMPLES = 5
 SHORT_MATCH_MAX_BOOST = 0.10
 MAX_FEEDBACK_PER_RECORDING = 3
 FEEDBACK_GUARD = 0.05
+NEGATIVE_MARGIN = 0.08
 
 
 def read_audio(path):
@@ -108,6 +109,7 @@ class SpeakerLabeler:
         self.cluster_threshold = cluster_threshold
         self.short_reference = None
         self.feedback_reference = None
+        self.negative_reference = None
         self.feedback_hash = None
         self.adapt_confirmed_speaker = False
         self.feedback_cache = {}
@@ -141,32 +143,55 @@ class SpeakerLabeler:
         self.diarizer = sherpa.OfflineSpeakerDiarization(config)
 
     def use_confirmed_feedback(self, store, device, current_recording):
-        """Derive a short-phrase profile from recent explicit confirmations for this device."""
-        self.feedback_reference = None
+        self.feedback_reference = self.negative_reference = None
         with store.connect() as db:
             rows = confirmed_speaker_rows(db, device, current_recording)
         self.feedback_hash = speaker_feedback_hash(rows)
-        vectors = []
+        references = {False: [], True: []}
         next_cache = {}
         for recording, artifact, payload in rows:
-            passages = json.loads(payload)["anthony_passages"]
-            key = (device, recording, artifact, hashlib.sha256(payload.encode()).digest())
-            try:
-                samples = self.feedback_cache.get(key)
-                if samples is None:
-                    samples = self.feedback_embeddings(store.root, artifact, passages)
-            except (OSError, ValueError, KeyError, TypeError, wave.Error):
-                continue
-            next_cache[key] = samples
-            vectors.extend((recording, sample) for sample in samples)
+            marks = json.loads(payload)
+            for negative, kinds in enumerate(("anthony_passages", "not_anthony_passages")):
+                passages = marks.get(kinds, ())
+                other = marks.get("anthony_passages" if negative else "not_anthony_passages", ())
+                # Old or hand-edited conflicting rows are deliberately excluded from both references.
+                passages = [p for p in passages if not any(
+                    p["start_s"] < q["end_s"] and p["end_s"] > q["start_s"] for q in other)]
+                if not passages:
+                    continue
+                key = (device, recording, artifact, hashlib.sha256(payload.encode()).digest(), negative)
+                try:
+                    samples = self.feedback_cache.get(key)
+                    if samples is None:
+                        samples = self.feedback_embeddings(store.root, artifact, passages, negative=bool(negative))
+                except (OSError, ValueError, KeyError, TypeError, wave.Error):
+                    continue
+                next_cache[key] = samples
+                references[bool(negative)].extend((recording, sample) for sample in samples)
         self.feedback_cache = next_cache
+        self.feedback_reference = self.coherent_reference(references[False])
+        self.negative_reference = self.coherent_reference(references[True])
+
+    @staticmethod
+    def coherent_reference(vectors):
         if len(vectors) >= MIN_CONFIRMED_EXAMPLES:
             center = unit(np.mean([vector for _, vector in vectors], axis=0))
             inliers = [(recording, vector) for recording, vector in vectors if cosine(vector, center) >= 0.8]
             if len(inliers) >= MIN_CONFIRMED_EXAMPLES and len({recording for recording, _ in inliers}) >= 2:
-                self.feedback_reference = unit(np.mean([vector for _, vector in inliers], axis=0))
+                return unit(np.mean([vector for _, vector in inliers], axis=0))
+        return None
 
-    def feedback_embeddings(self, root, artifact, passages):
+    def negative_veto(self, embedding):
+        negative = getattr(self, "negative_reference", None)
+        if negative is None:
+            return False
+        positive = cosine(embedding, self.reference)
+        learned = getattr(self, "feedback_reference", None)
+        if learned is not None:
+            positive = max(positive, cosine(embedding, learned))
+        return cosine(embedding, negative) > positive + NEGATIVE_MARGIN
+
+    def feedback_embeddings(self, root, artifact, passages, *, negative=False):
         folder = root / "processed"
         path = (root / artifact).resolve()
         if not path.is_relative_to(folder):
@@ -210,7 +235,7 @@ class SpeakerLabeler:
                         vector = self.embedder.embedding(audio)
                     except ValueError:
                         continue
-                    if cosine(vector, self.reference) >= self.threshold - FEEDBACK_GUARD:
+                    if negative or cosine(vector, self.reference) >= self.threshold - FEEDBACK_GUARD:
                         verified.append((left / RATE, right / RATE, vector))
                     if len(verified) >= MAX_FEEDBACK_PER_RECORDING:
                         break
@@ -272,7 +297,8 @@ class SpeakerLabeler:
         left = max(start, center - 4)
         right = min(end, center + 4)
         embedding = self.embedder.embedding(audio[round(left * RATE):round(right * RATE)])
-        return cosine(embedding, self.reference)
+        primary = cosine(embedding, self.reference)
+        return min(primary, self.threshold - 1e-6) if self.negative_veto(embedding) else primary
 
     def score_short(self, embedding):
         primary = cosine(embedding, self.reference)
@@ -307,7 +333,7 @@ class SpeakerLabeler:
                 learned = min(cosine(embedding, self.feedback_reference), primary + SHORT_MATCH_MAX_BOOST)
                 if learned > score:
                     score, source = learned, "confirmed_feedback"
-            if score >= self.threshold:
+            if score >= self.threshold and not self.negative_veto(embedding):
                 passage.update(speaker="Anthony", speaker_score=score, speaker_source=source)
                 for word in passage["words"]:
                     word.update(speaker="Anthony", speaker_score=score, speaker_source=source)

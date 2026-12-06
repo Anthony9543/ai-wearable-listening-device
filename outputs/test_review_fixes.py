@@ -133,8 +133,8 @@ class ReviewChecks(unittest.TestCase):
         artifact.parent.mkdir(exist_ok=True)
         artifact.write_text(json.dumps({"moments": entries}), encoding="utf-8")
         with self.store.connect() as db:
-            db.execute("""INSERT INTO recordings(device_id,recording_id,revision,changed_at,done_revision,result_path)
-                       VALUES(?,?,?,?,?,?)""", (DEVICE, "synthetic", 1, time.time(), 1, "processed/test.json"))
+            db.execute("""INSERT INTO recordings(device_id,recording_id,revision,changed_at,done_revision,result_path,result_engine)
+                       VALUES(?,?,?,?,?,?,?)""", (DEVICE, "synthetic", 1, time.time(), 1, "processed/test.json", "faster-whisper"))
         origin = "http://127.0.0.1:8766"
         headers = {"Origin": origin, "X-Wearable-Dashboard": "1"}
         inbox = f"/api/moments/{DEVICE}"

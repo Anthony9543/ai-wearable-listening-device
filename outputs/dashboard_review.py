@@ -84,5 +84,5 @@ def summary(recordings, texts, device):
         for span in texts.get(recording["recording_id"], ()):
             people.add(span["speaker"])
             tokens.update(w for w in re.findall(r"\b[a-zA-Z]{5,}\b", span["text"].lower()) if w not in ignored)
-    return {"people": sorted(people), "topics": [word for word, _ in tokens.most_common(6)]}
+    return {"people": sorted(people), "topics": [word for word, _ in sorted(tokens.items(), key=lambda x: (-x[1], x[0]))[:6]]}
 

@@ -131,6 +131,7 @@ def run(root,dest,webkit=False,chrome=None,backlog_only=False):
                 workspace_screenshots(browser, root, port, dest)
                 safe_area_screenshots(browser, root, port, dest)
             backlog_screenshots(browser, root, port, dest, baseline=False)
+            check_duo_preference(browser, port)
             browser.close()
     finally:
         server.should_exit=True
@@ -309,6 +310,30 @@ def workspace_screenshots(browser, root, port, dest):
                 page.locator("#device-pill").get_by_text("Studio wearable").wait_for()
             page.close()
             print("PASS workspace",width,theme,flush=True)
+
+
+def check_duo_preference(browser, port):
+    page = browser.new_page(viewport={"width":390,"height":844})
+    base = f"http://127.0.0.1:{port}/"
+    page.goto(base+"#settings")
+    page.locator('html[data-phone-nav="bottom"]').wait_for()
+    page.locator("html").evaluate("(node) => node.style.setProperty('--safe-right','140px')")
+    page.locator('html[data-phone-nav="right"]').wait_for()
+    page.locator("html").evaluate("(node) => node.style.removeProperty('--safe-right')")
+    page.locator('html[data-phone-nav="bottom"]').wait_for()
+    page.locator("#phone-navigation").select_option("bottom")
+    page.locator("html").evaluate("(node) => node.style.setProperty('--safe-right','140px')")
+    assert page.locator("html").get_attribute("data-phone-nav") == "bottom"
+    page.locator("#phone-navigation").select_option("auto")
+    page.locator('html[data-phone-nav="right"]').wait_for()
+    page.locator("#phone-navigation").select_option("right")
+    page.goto(base+"#home")
+    page.reload()
+    page.locator('html[data-phone-nav="right"]').wait_for()
+    page.goto(base+"?nav=bottom#home")
+    page.locator('html[data-phone-nav="bottom"]').wait_for()
+    page.close()
+    print("PASS late Duo inset and saved navigation override",flush=True)
 
 
 def safe_area_screenshots(browser, root, port, dest):

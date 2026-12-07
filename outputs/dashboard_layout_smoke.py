@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import threading
@@ -124,6 +125,7 @@ def run(root,dest,webkit=False,chrome=None):
             check_feedback_hint(browser, root, port)
             if not webkit:
                 workspace_screenshots(browser, root, port, dest)
+                safe_area_screenshots(browser, root, port, dest)
             browser.close()
     finally:
         server.should_exit=True
@@ -174,6 +176,13 @@ def workspace_screenshots(browser, root, port, dest):
                 page.goto(f"http://127.0.0.1:{port}/#settings")
                 page.get_by_role("heading",name="Privacy & retention").wait_for()
                 assert page.locator("#theme").input_value() == theme
+                owner=page.locator("#owner-name-form")
+                owner.get_by_label("Your display name").fill("Taylor")
+                owner.get_by_role("button",name="Save").click()
+                page.goto(f"http://127.0.0.1:{port}/#home")
+                page.get_by_role("heading",name=re.compile(r"Good (morning|afternoon|evening), Taylor")).wait_for()
+                page.goto(f"http://127.0.0.1:{port}/#settings")
+                page.get_by_role("heading",name="Interface").wait_for()
                 assert page.get_by_role("button",name="Delete last 10 min").is_visible()
                 form = page.locator("#display-name-form")
                 form.get_by_label("Device display name").fill("Studio wearable")
@@ -181,6 +190,95 @@ def workspace_screenshots(browser, root, port, dest):
                 page.locator("#device-pill").get_by_text("Studio wearable").wait_for()
             page.close()
             print("PASS workspace",width,theme,flush=True)
+
+
+def safe_area_screenshots(browser, root, port, dest):
+    from dashboard_day_smoke import populate_workspace
+
+    populate_workspace(root)
+    width,height=520,890
+    insets={"top":30,"right":140,"bottom":28,"left":6}
+
+    def safe(locator):
+        box=locator.bounding_box()
+        assert box and box["width"]>=44 and box["height"]>=44, box
+        assert box["x"]>=insets["left"] and box["y"]>=insets["top"], box
+        assert box["x"]+box["width"]<=width-insets["right"]+.1, box
+        assert box["y"]+box["height"]<=height-insets["bottom"]+.1, box
+        return box
+
+    for mode in ("right","bottom"):
+        page=browser.new_page(viewport={"width":width,"height":height},color_scheme="dark",reduced_motion="reduce")
+        css=":root{"+ ";".join(f"--safe-{side}:{amount}px" for side,amount in insets.items())+"}"
+        page.route("**/workspace.css",lambda route: route.fulfill(
+            response=(response:=route.fetch()),body=response.text()+css))
+        # Right mode must detect the simulated inset automatically. Force
+        # bottom mode with the same inset to test its full safe-width layout.
+        query="" if mode=="right" else "?nav=bottom"
+        base=f"http://127.0.0.1:{port}/{query}"
+        page.goto(base+"#home")
+        page.locator(".brief-lead").wait_for()
+        assert page.locator("html").get_attribute("data-phone-nav")==mode
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        nav=[safe(page.locator("#primary-nav a").nth(i)) for i in range(6)]
+        if mode=="right":
+            assert len({round(box["x"]) for box in nav})==1
+            assert len({round(box["y"]) for box in nav})==6
+            assert height-insets["bottom"]-12 <= nav[-1]["y"]+nav[-1]["height"]
+            assert page.locator("#primary-nav a").first.evaluate("(node)=>getComputedStyle(node).borderRadius") == "50%"
+            assert not page.locator("#primary-nav .rail-label").first.is_visible()
+            assert page.locator("#inbox-nav-count").evaluate("(node)=>getComputedStyle(node).fontSize") == "0px"
+        else:
+            assert max(box["width"] for box in nav)-min(box["width"] for box in nav)<1
+            assert len({round(box["y"]) for box in nav})==1
+        page.get_by_role("link",name="Review inbox, 2 pending",exact=True).wait_for()
+        page.screenshot(path=str(dest/f"safe-{mode}-home.png"))
+        page.locator("#device-pill").click()
+        drawer=page.get_by_role("dialog",name="Diagnostics")
+        close=drawer.get_by_role("button",name="Close",exact=True)
+        safe(close)
+        header=drawer.locator(".drawer-title").bounding_box()
+        first=drawer.locator(".drawer-controls").bounding_box()
+        assert first["y"]>=header["y"]+header["height"], (first,header)
+        assert drawer.get_by_text("Battery telemetry pending",exact=True).count()==1
+        assert drawer.get_by_text("Battery ADC",exact=True).count()==0
+        page.screenshot(path=str(dest/f"safe-{mode}-diagnostics.png"))
+        drawer.locator(".diagnostic-scroll").evaluate("(node) => node.scrollTop = node.scrollHeight")
+        assert drawer.locator(".drawer-title").bounding_box()["y"]==header["y"]
+        page.mouse.click(width-8,height//2)
+        assert not drawer.is_visible()
+        page.locator("#device-pill").click()
+        page.keyboard.press("Escape")
+        assert not drawer.is_visible()
+        page.locator("#device-pill").click()
+        title=drawer.get_by_role("heading",name="Diagnostics")
+        title.dispatch_event("pointerdown",{"pointerType":"touch","pointerId":2,"clientX":70,"clientY":60,"bubbles":True})
+        title.dispatch_event("pointerup",{"pointerType":"touch","pointerId":2,"clientX":72,"clientY":135,"bubbles":True})
+        assert not drawer.is_visible()
+        page.goto(base+"#recordings")
+        page.locator(".conversation > summary").first.wait_for()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.screenshot(path=str(dest/f"safe-{mode}-recordings.png"))
+        reveal_source(page,"appointment").click()
+        safe(page.locator("#transcript-dialog").get_by_role("button",name="Close",exact=True))
+        page.keyboard.press("Escape")
+        page.locator("#confirm").evaluate("(dialog) => dialog.showModal()")
+        safe(page.locator("#confirm").get_by_role("button",name="Cancel",exact=True))
+        safe(page.locator("#confirm").get_by_role("button",name="Delete",exact=True))
+        page.keyboard.press("Escape")
+        if mode=="bottom":
+            def more_results(route):
+                result=route.fetch()
+                route.fulfill(response=result,json={**result.json(),"has_more":True})
+            page.route("**/api/conversations/**",more_results)
+            page.reload()
+            page.get_by_role("button",name="Next",exact=True).click()
+            page.get_by_text("Page 2",exact=True).wait_for()
+            page.locator('[data-nav="search"]').click()
+            page.locator('[data-nav="recordings"]').click()
+            page.get_by_text("Page 1",exact=True).wait_for()
+        page.close()
+        print(f"PASS safe-area {mode} with 140 px right inset",flush=True)
 
 
 def check_feedback_hint(browser, root, port):

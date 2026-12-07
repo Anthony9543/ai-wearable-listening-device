@@ -103,7 +103,7 @@ def run(root,cert,key,model_path,pcm):
                         if time.monotonic()-last_report>45:
                             report()
                             last_report=time.monotonic()
-                        row=dashboard.get("/api/overview").json()["recordings"][0]
+                        row=dashboard.get("/api/overview?page=1").json()["recordings"][0]
                         if row["state"]=="speech-preview" and row["speech"]=="words":
                             print(f"visible preview {time.monotonic()-sealed:.2f} s after final receipt at 100 KiB/s",flush=True)
                             break

@@ -50,7 +50,7 @@ def dashboard(root, port):
                 if process.poll() is not None:
                     raise RuntimeError("Dashboard exited")
                 try:
-                    expect(dashboard_request(port, "GET", "/api/overview"), 200)
+                    expect(dashboard_request(port, "GET", "/api/overview?page=1"), 200)
                     break
                 except OSError:
                     time.sleep(.15)
@@ -100,9 +100,9 @@ def rec(name, seconds, revision=None, *, complete=False, age=0, seq=0):
 
 def scenario(root, client, port, model_dir):
     data = root / "data"
-    get = lambda: expect(dashboard_request(port, "GET", "/api/overview"), 200)
+    get = lambda: expect(dashboard_request(port, "GET", "/api/overview?page=1"), 200)
     expect(dashboard_request(port, "POST", "/api/worker", {"paused": True}, origin=False), 403)
-    expect(dashboard_request(port, "GET", "/api/overview", headers={"Host": "unrelated.test"}), 403)
+    expect(dashboard_request(port, "GET", "/api/overview?page=1", headers={"Host": "unrelated.test"}), 403)
     snapshot = {"items": [{"id":"demo-only","title":"Synthetic pending review","state":"pending"}]}
     expect(dashboard_request(port,"POST","/api/hermes/pending",snapshot,
                              headers={"X-Wearable-Hermes":"1"}),403)

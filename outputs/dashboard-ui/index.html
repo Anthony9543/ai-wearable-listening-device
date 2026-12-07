@@ -10,7 +10,7 @@
     <a href="#home" data-nav="home" aria-label="Home" title="Home"><span data-icon="home"></span><span class="rail-label">Home</span></a>
     <a href="#recordings" data-nav="recordings" aria-label="Recordings" title="Recordings"><span data-icon="layers"></span><span class="rail-label">Recordings</span></a>
     <a href="#moments" data-nav="moments" aria-label="Moments" title="Moments"><span data-icon="bookmark"></span><span class="rail-label">Moments</span></a>
-    <a href="#inbox" data-nav="inbox" aria-label="Review inbox" title="Review inbox"><span data-icon="inbox"></span><span class="rail-label">Review inbox</span></a>
+    <a href="#inbox" data-nav="inbox" aria-label="Review inbox" title="Review inbox"><span data-icon="inbox"></span><span class="rail-label">Review inbox</span><span id="inbox-nav-count" class="nav-count" hidden></span></a>
     <a href="#search" data-nav="search" aria-label="Search" title="Search"><span data-icon="search"></span><span class="rail-label">Search</span></a>
     <a href="#settings" data-nav="settings" aria-label="Settings" title="Settings"><span data-icon="settings"></span><span class="rail-label">Settings</span></a>
   </nav>
@@ -31,9 +31,9 @@
 <section id="search-area" hidden><form id="transcript-search" class="panel search-form"><label for="query">Search transcript text</label><div><input id="query" placeholder="Enter a word or phrase" maxlength="200" required><button class="primary">Search</button></div><label class="speaker-filter"><input id="search-mine" type="checkbox"> Moments I said</label></form><section id="results" class="panel spacer" hidden aria-live="polite"></section></section>
 <div id="content" aria-live="off" aria-busy="true"><span class="sr-only" role="status">Loading dashboard</span><div class="skeleton"></div><div class="skeleton tall"></div></div>
 </main>
-<dialog id="diagnostics" aria-labelledby="diagnostics-title"><header class="drawer-title"><h2 id="diagnostics-title">Diagnostics</h2><form method="dialog"><button>Close</button></form></header>
-  <div class="drawer-controls"><label for="device">Device</label><select id="device" hidden></select><button id="refresh" type="button">Refresh</button></div>
-  <div id="diagnostic-content"></div>
+<dialog id="diagnostics" aria-labelledby="diagnostics-title"><header class="drawer-title"><form method="dialog"><button>Close</button></form><h2 id="diagnostics-title">Diagnostics</h2></header>
+  <div class="diagnostic-scroll"><div class="drawer-controls"><label for="device">Device</label><select id="device" hidden></select><button id="refresh" type="button">Refresh</button></div>
+  <div id="diagnostic-content"></div></div>
 </dialog>
 <dialog id="transcript-dialog" aria-labelledby="transcript-title"><div id="transcript-detail"></div><form method="dialog" class="dialog-close"><button>Close</button></form></dialog>
 <dialog id="confirm" aria-labelledby="delete-title"><form method="dialog"><h2 id="delete-title">Confirm deletion</h2><p id="delete-description"></p><div class="dialog-actions"><button value="cancel" autofocus>Cancel</button><button class="danger" value="delete">Delete</button></div></form></dialog>

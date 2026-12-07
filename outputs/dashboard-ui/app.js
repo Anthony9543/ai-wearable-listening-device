@@ -24,6 +24,51 @@ const icons = {
 };
 const icon = key => '<svg aria-hidden="true" viewBox="0 0 24 24">'+icons[key]+'</svg>';
 for (const node of document.querySelectorAll('[data-icon]')) node.innerHTML = icon(node.dataset.icon);
+const navOverride=new URLSearchParams(location.search).get('nav');
+function syncPhoneNav(){
+  const inset=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-right'));
+  document.documentElement.dataset.phoneNav=navOverride==='right'||navOverride==='bottom'?
+    navOverride:inset>=20?'right':'bottom';
+}
+syncPhoneNav();
+window.addEventListener('resize',syncPhoneNav);
+window.visualViewport?.addEventListener('resize',syncPhoneNav);
+const phoneNavObserver=new ResizeObserver(([entry])=>{
+  document.documentElement.style.setProperty('--phone-nav-height',entry.target.offsetHeight+'px');
+});
+phoneNavObserver.observe(document.querySelector('.rail'));
+for(const dialog of document.querySelectorAll('dialog')){
+  let onBackdrop=false;
+  function outside(event){
+    const box=dialog.getBoundingClientRect();
+    return event.target===dialog&&(event.clientX<box.left||event.clientX>=box.right||
+      event.clientY<box.top||event.clientY>=box.bottom);
+  }
+  dialog.addEventListener('pointerdown',event=>{onBackdrop=outside(event);});
+  dialog.addEventListener('click',event=>{if(onBackdrop&&outside(event))dialog.close('cancel');onBackdrop=false;});
+  dialog.addEventListener('cancel',event=>{event.preventDefault();dialog.close('cancel');});
+}
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape')document.querySelector('dialog.transcript-pane[open]')?.close('cancel');
+});
+document.addEventListener('click',event=>{
+  const pane=document.querySelector('dialog.transcript-pane[open]');
+  if(pane&&!pane.contains(event.target)&&!event.target.closest('[data-transcript], [data-seek-source], [data-seek]'))
+    pane.close('cancel');
+});
+const drawerHeader=document.querySelector('#diagnostics .drawer-title');
+let drawerTouch=null;
+drawerHeader.addEventListener('pointerdown',event=>{
+  if(event.pointerType==='touch'&&!event.target.closest('button'))
+    drawerTouch={pointer:event.pointerId,x:event.clientX,y:event.clientY};
+});
+drawerHeader.addEventListener('pointercancel',()=>{drawerTouch=null;});
+drawerHeader.addEventListener('pointerup',event=>{
+  const start=drawerTouch;
+  drawerTouch=null;
+  if(start?.pointer===event.pointerId&&event.clientY-start.y>=60&&Math.abs(event.clientX-start.x)<35)
+    byId('diagnostics').close('cancel');
+});
 const compactRail = matchMedia('(max-width: 760px)');
 let collapsed = document.documentElement.dataset.rail === 'compact', mobileExpanded = false;
 function syncRail() {
@@ -87,7 +132,7 @@ function showNotice(text, error=false) {
 }
 async function refresh() {
   const id=++loadId;
-  const next=await api('/api/overview?page='+page+(selected?'&device='+encodeURIComponent(selected):''));
+  const next=await api('/api/overview'+(selected?'?device='+encodeURIComponent(selected):''));
   if(id!==loadId)return;
   data=next;
   if (!data.devices.some(d=>d.id===selected)) selected = data.devices[0]?.id;
@@ -104,6 +149,7 @@ function remember(key, value) {
     localStorage.setItem('wearable-'+key, value);
   } catch {}
 }
+function ownerName(){ return remember('owner-name') || 'Anthony'; }
 function deviceName(device) {
   return device ? remember('name-'+device.id) || 'Wearable' : 'Wearable';
 }
@@ -130,12 +176,11 @@ function rawRow(rec, inline=false) {
   const id=escape(rec.recording_id);
   const label=rec.title || (rec.timestamp==null?'Recording · Time unknown':'Recording at '+clock(rec.timestamp));
   const speech={words:'With speech',no_words:'No words transcribed',no_speech:'No speech detected'}[rec.speech];
-  const progress=rec.state==='failed'?'Needs attention':rec.state==='queued'&&rec.upload_expected>rec.upload_received?
-    'Uploading '+rec.upload_received+'/'+rec.upload_expected:rec.state==='queued'?'Waiting for transcript':rec.partial?'Partial transcript':null;
+  const progress=rec.state==='failed'?'Needs attention':rec.processing?'Processing':rec.partial?'Partial transcript':null;
   return '<article class="source-row"><div class="source-head"><div><strong title="'+id+'">'+escape(inline?
     (rec.timestamp==null?'Source recording':clock(rec.timestamp)):label)+'</strong>'+
     '<div class="row-meta">'+(!inline&&rec.timestamp!=null?escape(stamp(rec.timestamp))+' · ':'')+lengthLabel(rec.seconds)+
-    (rec.speakers?.length?' · '+escape(rec.speakers.map(s=>s==='Speaker 1'?'Unknown':s).join(', ')):'')+
+    (rec.speakers?.length?' · '+escape(rec.speakers.join(', ')):'')+
     (speech?'</div>'+badge(speech):'</div>')+(progress?badge(progress,'warn'):'')+'</div>'+
     '<div class="source-actions"><button data-transcript="'+id+'">Transcript</button>'+
     '<details class="row-menu"><summary aria-label="Recording actions" title="Recording actions">···</summary><div>'+
@@ -151,7 +196,7 @@ function conversationRow(group) {
   return '<details class="conversation" data-conversation="'+escape(group.id)+'"><summary>'+
     '<span class="conversation-mark">'+icon('wave')+'</span><div class="conversation-copy"><strong>'+escape(group.title)+'</strong>'+
     '<span class="row-meta">'+escape(label)+' · '+lengthLabel(group.seconds)+' · '+escape(group.speakers.join(', '))+'</span></div>'+
-    '<span class="conversation-meta">'+(group.speech?badge('With speech'):'')+(group.needs_review?badge('Needs review','warn'):'')+
+    '<span class="conversation-meta">'+(group.speech?badge('With speech'):'')+(group.processing?badge('Processing','warn'):'')+(group.needs_review?badge('Needs review','warn'):'')+
     icon('next')+'</span></summary><div class="conversation-sources">'+group.recordings.map(rec=>rawRow(rec,true)).join('')+'</div></details>';
 }
 async function renderRecordings() {
@@ -162,10 +207,14 @@ async function renderRecordings() {
     '</div><div class="segmented mode" aria-label="Recording view">'+
     Object.entries({conversations:'Conversations',raw:'Raw segments'}).map(([key,title])=>
       '<button data-recording-view="'+key+'" aria-pressed="'+(key===recordingView)+'">'+title+'</button>').join('')+
-    '</div></div><section class="panel recording-list" id="recording-list" aria-busy="true"><p class="hint">Loading recordings…</p></section>';
+    '</div><div class="recording-date"><label for="recording-day">Recording day</label><input id="recording-day" type="date" value="'+escape(selectedDay)+'"></div>'+
+    '</div><section class="panel recording-list" id="recording-list" aria-busy="true"><p class="hint">Loading recordings…</p></section>';
+  byId('recording-day').onchange=event=>{
+    if(event.target.value){selectedDay=event.target.value;page=1;renderRecordings();}
+  };
   try {
     const result=device?await api('/api/conversations/'+encodeURIComponent(device)+'?view='+recordingView+
-      '&filter='+recordingFilter+'&page='+page):{items:[],has_more:false};
+      '&filter='+recordingFilter+'&day='+encodeURIComponent(selectedDay)+'&page='+page):{items:[],has_more:false};
     if(generation!==recordingRequest||viewName()!=='recordings')return;
     const mount=byId('recording-list');
     mount.innerHTML=result.items.map(row=>recordingView==='raw'?rawRow(row):conversationRow(row)).join('')||
@@ -201,7 +250,7 @@ content.addEventListener('toggle',async event=>{
         (result.provisional?'<p class="hint">Speech preview · Full transcript pending</p>':'')+
         (spans.length?spans.map(span=>'<div class="inline-span"><button data-seek-source="'+Number(span.start_s)+
         '" data-source="'+escape(id)+'">'+stampTime(span.start_s)+'</button><span><strong>'+
-        escape(span.speaker==='Speaker 1'?'Unknown':span.speaker)+'</strong> '+escape(span.text)+'</span></div>').join(''):
+        escape(span.speaker)+'</strong> '+escape(span.text)+'</span></div>').join(''):
         '<p class="hint">No transcribed speech in this source.</p>'):
         (chunkLinks(result.recording,id)?'<ul>'+chunkLinks(result.recording,id)+'</ul>':'<p class="hint">No source chunks available.</p>');
     } catch(error) {
@@ -214,7 +263,8 @@ function interfaceSettings(device) {
   return '<section class="panel inset"><h2>Interface</h2><div class="setting-row"><label for="theme">Appearance</label>'+
     '<select id="theme">'+Object.entries({dark:'Dark',light:'Light',system:'System'}).map(([key,title])=>
     '<option value="'+key+'"'+(key===window.wearableTheme.preference()?' selected':'')+'>'+title+'</option>').join('')+
-    '</select></div>'+(device?'<form id="display-name-form" class="setting-row"><label for="display-name">Device display name</label>'+
+    '</select></div><form id="owner-name-form" class="setting-row"><label for="owner-name">Your display name</label>'+
+    '<input id="owner-name" name="name" maxlength="40" required value="'+escape(ownerName())+'"><button>Save</button></form>'+(device?'<form id="display-name-form" class="setting-row"><label for="display-name">Device display name</label>'+
     '<input id="display-name" name="name" maxlength="40" required value="'+escape(deviceName(device))+'"><button>Save</button></form>':'')+'</section>';
 }
 function privacySettings() {
@@ -399,14 +449,21 @@ byId('refresh').onclick=async ()=>{
   catch (error) { showNotice(error.message,true); }
 };
 selector.onchange=()=>{selected=selector.value;page=1;momentsPage=1;inboxWindow=null;strip=null;byId('results').hidden=true;showNotice('');refresh().catch(e=>showNotice(e.message,true));};
+let lastView=viewName();
 window.addEventListener('hashchange',()=>{
   showNotice('');
-  if(viewName()==='home' && page!==1){
-    page=1;
-    refresh().catch(e=>showNotice(e.message,true));
-  } else render();
+  if(lastView!==viewName())page=1;
+  lastView=viewName();
+  render();
 });
 content.addEventListener('submit',event=>{
+  if(event.target.id==='owner-name-form'){
+    event.preventDefault();
+    remember('owner-name',new FormData(event.target).get('name').trim()||'Anthony');
+    render();
+    showNotice('Display name saved.');
+    return;
+  }
   if(event.target.id==='display-name-form'){
     event.preventDefault();
     remember('name-'+selected,new FormData(event.target).get('name').trim()||'Wearable');
@@ -701,10 +758,10 @@ function bytesLabel(bytes) {
 }
 function greeting(){
   const hour=new Date().getHours();
-  return 'Good '+(hour<12?'morning':hour<18?'afternoon':'evening')+', Anthony';
+  return 'Good '+(hour<12?'morning':hour<18?'afternoon':'evening')+', '+ownerName();
 }
 function home(){
-  return '<div class="day-heading"><div><h2>'+greeting()+'</h2></div><div class="date-controls">'+
+  return '<div class="day-heading"><div><h2>'+escape(greeting())+'</h2></div><div class="date-controls">'+
     '<label class="sr-only" for="day-picker">Recording day</label><button data-day-delta="-1" aria-label="Previous day">‹</button>'+
     '<input id="day-picker" type="date" value="'+escape(selectedDay)+'"><button data-day-delta="1" aria-label="Next day">›</button>'+
     '</div></div><div class="day-hero"><section class="panel brief-card" aria-labelledby="brief-title"><h2 id="brief-title">Today’s brief</h2>'+
@@ -799,9 +856,12 @@ function renderStatus() {
     cell('Quarantined SD chunks',report?.rejected_count)+cell('Unreadable recording seals',report?.bad_seal_groups)+
     cell('Unrecovered SD chunks',report?.unrecovered_count)+
     cell('Last rejection',report?.last_rejected_code)+
-    cell('Battery',Number.isFinite(battery)?battery+'%':'Battery telemetry pending')+
-    cell('Battery voltage',fact(report?.battery_mv,' mV'))+cell('Undocked battery voltage',fact(report?.undocked_battery_mv,' mV'))+
-    cell('Battery ADC',fact(report?.battery_adc_mv,' mV'))+
+    ([battery,report?.battery_mv,report?.undocked_battery_mv,report?.battery_adc_mv].some(Number.isFinite)?
+    (Number.isFinite(battery)?cell('Battery',battery+'%'):'')+
+    (report.battery_mv==null?'':cell('Battery voltage',fact(report.battery_mv,' mV')))+
+    (report.undocked_battery_mv==null?'':cell('Undocked battery voltage',fact(report.undocked_battery_mv,' mV')))+
+    (report.battery_adc_mv==null?'':cell('Battery ADC',fact(report.battery_adc_mv,' mV'))):
+    '<div class="battery-pending"><dt>Battery telemetry pending</dt><dd></dd></div>')+
     cell('SD storage free',report?.sd_free_bytes==null?null:bytesLabel(report.sd_free_bytes))+
     cell('Charging',chargeLabel(report))+cell('Last seen',(strip?.seen_at??device?.seen_at)?stamp(strip?.seen_at??device?.seen_at):null)+
     cell('Recording',report?report.recording_active?'Capturing':report.recording_enabled?'Ready':'Off':null)+
@@ -856,10 +916,15 @@ async function renderDay() {
       '<div><span>Moments</span><strong>'+count(day.moment_count)+'</strong></div>'+
       '<div><span>Open review</span><strong>'+count(day.approval_count)+'</strong></div></div>'+
       (summary.topics.length?'<div class="brief-line"><span>Topics</span><div class="topic-list">'+summary.topics.map(topic=>badge(topic)).join('')+'</div></div>':'')+
-      (summary.people.length?'<div class="brief-line"><span>Speakers</span><strong>'+escape(summary.people.map(s=>s==='Speaker 1'?'Unknown':s).join(', '))+'</strong></div>':''):
+      (summary.people.length?'<div class="brief-line"><span>Speakers</span><strong>'+escape(summary.people.join(', '))+'</strong></div>':''):
       '<div class="brief-empty"><p>No conversations captured yet '+dayName+'. Dock your wearable to sync.</p>'+
       '<button class="link-button" data-day-delta="-1">View previous day →</button></div>';
     const approvals=day?.approvals??[];
+    const navCount=byId('inbox-nav-count');
+    const pending=day?.approval_count??0;
+    navCount.hidden=!pending;
+    navCount.textContent=pending>99?'99+':String(pending);
+    navCount.closest('a').setAttribute('aria-label',pending?'Review inbox, '+pending+' pending':'Review inbox');
     byId('day-approvals').innerHTML=(day?.adapter_offline?'<p class="adapter-note">'+badge('Adapter offline · Queued safely')+'</p>':'')+
       (approvals.length?approvals.map(item=>'<article class="approval-row" data-item="'+escape(item.id)+
       '" data-version="'+item.version+'" data-window-id="'+escape(item.window)+'">'+

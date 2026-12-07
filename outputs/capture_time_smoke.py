@@ -48,8 +48,8 @@ def check(root):
         assert db.execute("SELECT recorded_start_wall FROM segments WHERE recording_id=?",(unknown,)).fetchone()[0] is None
     with TestClient(dashboard_app(root),base_url="http://127.0.0.1:8766") as dash:
         with patch("dashboard.recorded_order", wraps=recorded_order) as sort:
-            rows = dash.get("/api/overview").json()["recordings"]
-            assert dash.get("/api/overview").json()["recordings"] == rows
+            rows = dash.get("/api/overview?page=1").json()["recordings"]
+            assert dash.get("/api/overview?page=1").json()["recordings"] == rows
             assert sort.call_count == 1
         assert [r["recording_id"] for r in rows]==[newest,unknown,second,first],rows
         assert rows[1]["time_uncertain"]
@@ -111,7 +111,7 @@ def check(root):
         copied.execute("DELETE FROM boot_observations")
         copied.commit()
     with TestClient(dashboard_app(migration),base_url="http://127.0.0.1:8766") as dash:
-        assert dash.get("/api/overview").status_code == 200
+        assert dash.get("/api/overview?page=1").status_code == 200
     migrated = Store(migration)
     with migrated.connect() as db:
         assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"

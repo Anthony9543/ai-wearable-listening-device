@@ -108,7 +108,7 @@ def run(root, certificate, key_path, count, quiet, voice, model, mode, pace=0):
                 with closing(sqlite3.connect(data_url, uri=True)) as db, TestClient(
                         dashboard_app(data), base_url="http://127.0.0.1:8766") as dashboard:
                     def visible_words():
-                        response = dashboard.get("/api/overview")
+                        response = dashboard.get("/api/overview?page=1")
                         assert response.status_code == 200
                         return any(row.get("speech") == "words" for row in response.json()["recordings"])
                     for index, (audio, raw) in enumerate(chain((first,), pending)):
@@ -147,7 +147,7 @@ def run(root, certificate, key_path, count, quiet, voice, model, mode, pace=0):
                 if worker:
                     assert first_transcribed is not None, "Worker did not publish a synthetic transcript"
                     with TestClient(dashboard_app(data), base_url="http://127.0.0.1:8766") as dashboard:
-                        response = dashboard.get("/api/overview")
+                        response = dashboard.get("/api/overview?page=1")
                         assert response.status_code == 200
                         assert any(row.get("speech") == "words" for row in response.json()["recordings"])
                     assert first_transcribed < 300, "Dashboard speech target missed"

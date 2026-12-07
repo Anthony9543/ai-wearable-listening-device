@@ -321,16 +321,19 @@ def inbox_db(root):
 class PairChecks(unittest.TestCase):
     def test_pair_identity_and_no_command_line_in_output(self):
         service = deploy.WindowsServices(deploy.Config())
-        exe = r"C:\fixture\pythonw.exe"
-        task = {"name": "Worker", "exe": exe, "arguments": f"worker.py --token {SECRET}",
+        exe = r"C:\fixture\venv\Scripts\pythonw.exe"
+        task = {"name": "Worker", "exe": exe, "arguments": f'worker.py --data-dir "C:/Work/Private Data" --token {SECRET}',
                 "state": "Running", "directory": r"C:\fixture"}
         raw = f'"{exe}" {task["arguments"]}'
         parent = {"pid": 10, "parent": 2, "exe": "pythonw.exe", "cmd": raw,
                   "path": exe, "bytes": 5 * 2**20}
-        child = {**parent, "pid": 11, "parent": 10, "path": r"C:\runtime\pythonw.exe", "bytes": 556 * 2**20}
+        base = r"C:\Base Python\pythonw.exe"
+        child = {**parent, "pid": 11, "parent": 10, "path": base, "bytes": 556 * 2**20,
+                 "cmd": f'"{base}" "WORKER.py" --data-dir "c:/work/private data" --token "{SECRET}"'}
         service.actions = {"Worker": task}
         for procs, good in (([parent, child], True), ([parent], False),
-                            ([parent, child, {**child, "pid": 12}], False),
+                            ([parent, child, {**child, "pid": 12, "parent": 99}], False),
+                            ([parent, child, {**child, "pid": 12, "cmd": raw + " mismatch"}], False),
                             ([parent, {**child, "cmd": raw + " mismatch"}], False),
                             ([parent, {**child, "parent": 99}], False)):
             with self.subTest(procs=len(procs), good=good), patch.object(
@@ -341,8 +344,9 @@ class PairChecks(unittest.TestCase):
                     self.assertIn("556.0 MiB", report)
                     self.assertNotIn(SECRET, report)
                 else:
-                    with self.assertRaises(deploy.DeployError):
+                    with self.assertRaisesRegex(deploy.DeployError, r"Worker; matching PIDs .* child PIDs") as error:
                         service.verify()
+                    self.assertNotIn(SECRET, str(error.exception))
 
 
 class WindowsInventoryChecks(unittest.TestCase):

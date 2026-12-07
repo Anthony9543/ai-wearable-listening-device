@@ -1,12 +1,15 @@
 """Deploy the Windows wearable PC services from a separate checkout."""
 import argparse
+import ctypes
+from ctypes import wintypes
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
+import ntpath
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import shutil
 import sqlite3
@@ -369,6 +372,48 @@ def rehearse(cfg, git, target, python, temp, report):
     return changed
 
 
+PYTHON_EXECUTABLES = {"python.exe", "pythonw.exe"}
+PATH_OPTIONS = {"--data-dir", "--tls-cert", "--tls-key", "--hmac-keys", "--intake-ca",
+                "--model-dir", "--speaker-model-dir", "--log"}
+
+
+def windows_argv(command):
+    """Use the native Windows parser, including its quote and backslash rules."""
+    parse = ctypes.windll.shell32.CommandLineToArgvW
+    parse.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
+    parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+    release = ctypes.windll.kernel32.LocalFree
+    release.argtypes = (ctypes.c_void_p,)
+    release.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    argv = parse(command.lstrip(), ctypes.byref(count))
+    if not argv:
+        raise DeployError("Could not parse Windows process arguments")
+    try:
+        return [argv[i] for i in range(count.value)]
+    finally:
+        release(argv)
+
+
+def normalized_args(argv, directory):
+    def path(value):
+        return ntpath.normcase(ntpath.normpath(ntpath.join(directory, value)))
+
+    values = []
+    script_seen = False
+    for i, value in enumerate(argv):
+        flag, separator, attached = value.partition("=")
+        if separator and flag in PATH_OPTIONS:
+            value = flag + separator + path(attached)
+        elif i and argv[i - 1] in PATH_OPTIONS:
+            value = path(value)
+        elif not script_seen and value.lower().endswith((".py", ".pyw")):
+            value = path(value)
+            script_seen = True
+        values.append(value)
+    return values
+
+
 class WindowsServices:
     INVENTORY = """
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -405,22 +450,39 @@ $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop |
 
     @staticmethod
     def matches(inventory, task):
-        # The two venv processes can have different executable paths. The full
-        # raw command line must match each other, and the launcher must match
-        # the scheduled executable and exact scheduled argument string.
-        args = (task["arguments"] or "").strip()
-        expected_exe = str(PureWindowsPath(task["exe"])).casefold()
-        commands = set()
+        expected = normalized_args(windows_argv("python.exe " + (task["arguments"] or ""))[1:],
+                                   task["directory"])
+        matches = []
         for process in inventory["procs"]:
-            raw = process["cmd"]
-            if not raw or not process["path"]:
+            if (not process["cmd"] or not process["path"]
+                    or process["exe"].casefold() not in PYTHON_EXECUTABLES
+                    or ntpath.basename(process["path"]).casefold() not in PYTHON_EXECUTABLES):
                 continue
-            if str(PureWindowsPath(process["path"])).casefold() != expected_exe:
-                continue
-            match = re.fullmatch(r'\s*(?:"([^"]+)"|(\S+))(?:\s+(.*))?', raw)
-            if match and (match[3] or "").strip() == args:
-                commands.add(raw)
-        return [process for process in inventory["procs"] if process["cmd"] in commands]
+            argv = windows_argv(process["cmd"])
+            if (argv and ntpath.basename(argv[0]).casefold() in PYTHON_EXECUTABLES
+                    and normalized_args(argv[1:], task["directory"]) == expected):
+                matches.append(process)
+        return matches
+
+    def pair(self, inventory, task):
+        processes = self.matches(inventory, task)
+        expected_exe = ntpath.normcase(ntpath.normpath(task["exe"]))
+        launchers = [p for p in processes
+                     if ntpath.normcase(ntpath.normpath(p["path"])) == expected_exe]
+        if len(launchers) == 1 and len(processes) == 2:
+            launcher = launchers[0]
+            child = next(p for p in processes if p["pid"] != launcher["pid"])
+            direct_children = [p["pid"] for p in inventory["procs"] if p["parent"] == launcher["pid"]]
+            if direct_children == [child["pid"]]:
+                return launcher, child
+        matching = sorted(p["pid"] for p in processes)
+        launcher_ids = {p["pid"] for p in launchers}
+        children = sorted(p["pid"] for p in inventory["procs"] if p["parent"] in launcher_ids)
+        raise DeployError(f"Expected one launcher/child pair: {task['name']}; "
+                          f"matching PIDs {matching}, launcher PIDs {sorted(launcher_ids)}, child PIDs {children}")
+
+    def remember_pair(self, task, pair):
+        self.commands[task["name"]].update((p["pid"], p["born"], p["cmd"]) for p in pair)
 
     def capture(self):
         inventory = self.inventory()
@@ -438,8 +500,7 @@ $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop |
             task_data = Path(directory) / (data[1] or data[2])
             if task_data.resolve() != self.cfg.data_dir:
                 raise DeployError(f"Task data directory differs from backup source: {task['name']}")
-        self.commands = {task["name"]: {p["cmd"] for p in self.matches(inventory, task)}
-                         for task in inventory["tasks"]}
+        self.commands = {task["name"]: set() for task in inventory["tasks"]}
 
     def python(self):
         if self.cfg.python.is_file():
@@ -457,15 +518,9 @@ $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop |
                 raise DeployError(f"Task action changed: {name}")
             if task["state"] != "Running":
                 raise DeployError(f"Task is not Running: {name}")
-            processes = self.matches(inventory, task)
-            pids = {p["pid"] for p in processes}
-            children = [p for p in processes if p["parent"] in pids]
-            if len(processes) != 2 or len(children) != 1:
-                raise DeployError(f"Expected one launcher/child pair: {name}")
-            child = children[0]
-            parent = next(p for p in processes if p["pid"] == child["parent"])
-            if child["cmd"] != parent["cmd"]:
-                raise DeployError(f"Launcher/child command lines differ: {name}")
+            parent, child = self.pair(inventory, task)
+            if self.commands is not None:
+                self.remember_pair(task, (parent, child))
             signature = digest(child["cmd"].encode())
             reports.append(f"{name}: Running; {parent['exe']} {parent['pid']} -> "
                            f"{child['exe']} {child['pid']}; child {child['bytes']/2**20:.1f} MiB; "
@@ -504,14 +559,20 @@ $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop |
     def stop(self):
         inventory = self.inventory()
         for task in inventory["tasks"]:
-            self.commands[task["name"]].update(p["cmd"] for p in self.matches(inventory, task))
+            try:
+                self.remember_pair(task, self.pair(inventory, task))
+            except DeployError:
+                # A partial startup may have no pair. Stop the scheduled task
+                # regardless, and refuse to terminate unverified process IDs.
+                continue
         self.change("Stop", reversed(self.cfg.tasks))
-        commands = set().union(*self.commands.values())
+        identities = set().union(*self.commands.values())
         for attempt in range(20):
             inventory = self.inventory()
-            leftovers = [p for p in inventory["procs"] if p["cmd"] in commands]
+            leftovers = [p for p in inventory["procs"] if (p["pid"], p["born"], p["cmd"]) in identities]
+            ambiguous = any(self.matches(inventory, task) for task in self.actions.values())
             running = any(task["state"] == "Running" for task in inventory["tasks"])
-            if not leftovers and not running:
+            if not leftovers and not running and not ambiguous:
                 return
             if attempt == 9 and not running:
                 for p in leftovers:

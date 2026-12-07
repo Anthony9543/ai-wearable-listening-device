@@ -120,6 +120,34 @@ class Reporter:
             pass
 
 
+def scrub_stderr(raw):
+    text = raw.decode("utf-8", errors="replace")
+    text = re.sub(r"-----BEGIN [^\r\n]+-----.*?(?:-----END [^\r\n]+-----|\Z)",
+                  "[REDACTED PEM]", text, flags=re.DOTALL)
+    text = re.sub(r"(?im)^.*(?:authorization|bearer)\s*[:= ]+.*$", "[REDACTED authorization]", text)
+    # Strip command echoes and source snippets. The error and stack locations
+    # still identify the failing import, line or Windows operation.
+    lines = []
+    secret = re.compile(
+        r"(?i)\b[\w.-]*(?:secret|password|passwd|token|credential|hmac|api[_-]?key|private[_-]?key|"
+        r"tls[_-]?key|wifi[_-]?key|(?<![\w.-])key)[\w.-]*[\x22\x27]?\s*[:=].*$"
+    )
+    for line in text.splitlines()[-20:]:
+        trimmed = line.strip()
+        if (trimmed.startswith(("+ ", "Command:", "Command line:", "CommandLine:", ">>>", "PS "))
+                or re.search(r"(?i)\bcommand(?: line)?\s*[:=]?\s*\[", line)
+                or re.search(r"(?i)(?:^|[\s\x22\x27/\\])(?:pythonw?|powershell|pwsh|git)(?:\.exe)?[\x22\x27]?\s+-", line)):
+            lines.append("[REDACTED command]")
+            continue
+        if line.startswith(("    ", "\t")) and not trimmed.startswith("File "):
+            continue
+        line = secret.sub("[REDACTED secret]", line)
+        line = re.sub(r"(?<![\w])(?:[A-Za-z0-9_+/=-]{32,})(?![\w])", "[REDACTED value]", line)
+        line = re.sub(r"(?<=://)[^/\s@]+@", "[REDACTED userinfo]@", line)
+        lines.append(line)
+    return "\n".join(lines).strip()[-1750:]
+
+
 def run(args, label, cwd=None, ok=(0,), timeout=120):
     try:
         result = subprocess.run(args, cwd=cwd, capture_output=True, timeout=timeout,
@@ -127,7 +155,9 @@ def run(args, label, cwd=None, ok=(0,), timeout=120):
     except (OSError, subprocess.TimeoutExpired):
         raise DeployError(f"{label} could not run or timed out") from None
     if result.returncode not in ok:
-        raise DeployError(f"{label} failed (exit {result.returncode})")
+        detail = scrub_stderr(result.stderr)
+        message = f"{label} failed (exit {result.returncode})"
+        raise DeployError(f"{message}\n{detail}" if detail else message)
     return result
 
 
@@ -503,10 +533,22 @@ $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop |
         self.commands = {task["name"]: set() for task in inventory["tasks"]}
 
     def python(self):
-        if self.cfg.python.is_file():
-            return self.cfg.python
-        # This restored PC keeps the shared venv outside the checkout.
-        return Path(self.actions[self.cfg.tasks[0]]["exe"]).with_name("python.exe")
+        # A stale uv venv can have a python.exe file whose base interpreter
+        # was removed. Test the candidate before selecting it for migrations.
+        task_python = Path(self.actions[self.cfg.tasks[0]]["exe"]).with_name("python.exe")
+        failures = []
+        for candidate in dict.fromkeys((self.cfg.python, task_python)):
+            if not candidate.is_file():
+                continue
+            try:
+                run([str(candidate), "-B", "-c", "import fastapi, pydantic, uvicorn"],
+                    "Wearable Python dependency probe", timeout=15)
+            except DeployError as error:
+                failures.append(str(error))
+            else:
+                return candidate
+        reason = f": {failures[-1]}" if failures else ""
+        raise DeployError("No working wearable Python interpreter" + reason)
 
     def verify(self):
         inventory = self.inventory()
@@ -741,6 +783,8 @@ def deploy(cfg, target, dry_run, services, health=http_health, rehearsal=rehears
         python = services.python()
         if not python.is_file():
             raise DeployError("Wearable Python executable is missing")
+        interpreter = "configured venv" if python == cfg.python else "Intake task Python fallback"
+        report(f"Interpreter: {interpreter} ({python})")
         pending_files(git, target, cfg.collision_allowlist)
 
         phase = "rehearsal"

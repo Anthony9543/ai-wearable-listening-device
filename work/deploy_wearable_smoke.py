@@ -318,6 +318,25 @@ def inbox_db(root):
         self.assertFalse((self.backup / "databases").exists())
 
 
+class SubprocessDiagnostics(unittest.TestCase):
+    def test_failure_includes_scrubbed_stderr(self):
+        cmd = [sys.executable, "-c", "import sys; print(sys.argv[1], file=sys.stderr); sys.exit(3)",
+               f"RuntimeError: fixture import failed; token={SECRET}"]
+        with self.assertRaisesRegex(deploy.DeployError, "fixture import failed") as error:
+            deploy.run(cmd, "Fixture subprocess")
+        self.assertIn("exit 3", str(error.exception))
+        self.assertIn("[REDACTED secret]", str(error.exception))
+        self.assertNotIn(SECRET, str(error.exception))
+
+    def test_scrubs_pem_and_command_echo(self):
+        raw = (f"Command line: python.exe test.py --token {SECRET}\n"
+               f"-----BEGIN PRIVATE KEY-----\n{SECRET}\n-----END PRIVATE KEY-----\n"
+               "RuntimeError: invalid fixture").encode()
+        stderr = deploy.scrub_stderr(raw)
+        self.assertNotIn(SECRET, stderr)
+        self.assertIn("RuntimeError: invalid fixture", stderr)
+
+
 class PairChecks(unittest.TestCase):
     def test_pair_identity_and_no_command_line_in_output(self):
         service = deploy.WindowsServices(deploy.Config())
@@ -413,6 +432,18 @@ class WindowsInventoryChecks(unittest.TestCase):
             with self.assertRaisesRegex(deploy.DeployError, "Task action changed"):
                 self.service.start()
         ps.assert_not_called()
+
+    def test_python_falls_back_when_configured_venv_cannot_start(self):
+        configured, task_python = self.cfg.python, self.cfg.live_repo / "active-venv/python.exe"
+        for path in (configured, task_python):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        self.tasks[0]["exe"] = str(task_python)
+        self.capture()
+        with patch.object(deploy, "run", side_effect=[deploy.DeployError("uv trampoline failed"), None]) as run:
+            self.assertEqual(self.service.python(), task_python)
+        self.assertEqual([call.args[0][0] for call in run.call_args_list],
+                         [str(configured), str(task_python)])
 
     def test_shutdown_probe_uses_intake_task_host_and_target_script(self):
         self.capture()

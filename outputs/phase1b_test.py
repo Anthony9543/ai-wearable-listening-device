@@ -129,9 +129,12 @@ def scenario(root, client, port, model_dir):
     desired = expect(edit_settings(port, 0, 15), 200)
     assert desired["revision"] == 1 and get()["devices"][0]["applied"]["revision"] == 0
     expect(edit_settings(port, 0, 30), 409, "SETTINGS_CHANGED")
+    capacity_report = status(0, sd_total_bytes=32000000000, sent_at_ms=observed["sent_at_ms"]+1)
+    expect(signed_control(client, STATUS, capacity_report), 200)
+    assert get()["devices"][0]["status"]["sd_total_bytes"] == 32000000000
     request = {key: status(0)[key] for key in ("device_id", "boot_id", "sent_at_ms")}
     assert expect(signed_control(client, SETTINGS, request), 200) == desired
-    expect(signed_control(client, STATUS, status(1, sent_at_ms=observed["sent_at_ms"]+1)), 200)
+    expect(signed_control(client, STATUS, status(1, sent_at_ms=observed["sent_at_ms"]+2)), 200)
     assert get()["devices"][0]["applied"]["revision"] == 1
     print("PASS pinned status, replay, scoped HMAC, freshness, settings concurrency and applied revision", flush=True)
 

@@ -51,6 +51,7 @@ class DeviceStatus(DeviceEnvelope):
     undocked_battery_at_ms: Offset | None = None
     undocked_battery_boot_ms: Offset | None = None
     sd_free_bytes: Offset | None
+    sd_total_bytes: Offset | None = None
     queue_count: Offset | None
     recording_enabled: bool
     recording_active: bool

@@ -59,6 +59,15 @@ def seed(root):
                 (flavor,(folder/"transcript.json").relative_to(root).as_posix(),identifier))
 
 
+def reveal_source(page, recording):
+    button = page.locator(f'[data-transcript="{recording}"]')
+    button.wait_for(state="attached")
+    group = page.locator(".conversation").filter(has=button)
+    if group.count() and group.get_attribute("open") is None:
+        group.locator(":scope > summary").click()
+    return button
+
+
 def run(root,dest,webkit=False,chrome=None):
     port=free_port()
     seed(root)
@@ -85,7 +94,7 @@ def run(root,dest,webkit=False,chrome=None):
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),(width,view)
                     page.screenshot(path=str(dest/f"{suffix}-{view}.png"),full_page=True)
                 page.goto(f"http://127.0.0.1:{port}/#recordings")
-                page.locator('[data-transcript="synthetic-recording-1"]').click()
+                reveal_source(page,"synthetic-recording-1").click()
                 dialog=page.locator("#transcript-dialog[open]")
                 dialog.wait_for()
                 assert dialog.evaluate("(node)=>node.scrollWidth <= node.clientWidth+1")
@@ -105,7 +114,7 @@ def run(root,dest,webkit=False,chrome=None):
                 else:
                     raise AssertionError(audio.evaluate("(node) => [node.readyState, node.paused, node.error?.code]"))
                 dialog.get_by_role("button",name="Close",exact=True).click()
-                page.locator('[data-transcript="synthetic-recording-0"]').click()
+                reveal_source(page,"synthetic-recording-0").click()
                 dialog.get_by_text("Speech preview, full transcript pending").wait_for()
                 assert dialog.get_by_role("button",name="Not me",exact=True).count()==0
                 assert dialog.get_by_role("checkbox",name="Moments I said").count()==0
@@ -113,10 +122,65 @@ def run(root,dest,webkit=False,chrome=None):
                 page.close()
                 print("PASS viewport",suffix,flush=True)
             check_feedback_hint(browser, root, port)
+            if not webkit:
+                workspace_screenshots(browser, root, port, dest)
             browser.close()
     finally:
         server.should_exit=True
         thread.join(10)
+
+
+def workspace_screenshots(browser, root, port, dest):
+    from dashboard_day_smoke import populate_workspace
+
+    device = populate_workspace(root)
+    for width, height in ((390,844),(1440,1000)):
+        for theme in ("dark","light"):
+            page = browser.new_page(viewport={"width":width,"height":height},color_scheme=theme)
+            page.add_init_script(f"localStorage.setItem('wearable-theme', '{theme}')")
+            page.goto(f"http://127.0.0.1:{port}/#home")
+            page.locator(f'#device option[value="{device}"]').wait_for(state="attached")
+            page.locator("#device-pill").click()
+            page.locator("#device").select_option(device)
+            page.get_by_role("dialog",name="Diagnostics").get_by_role("button",name="Close").click()
+            page.locator(".brief-lead").wait_for()
+            page.get_by_text("Send the draft checklist").wait_for()
+            stem = dest/f"workspace-{width}-{theme}"
+            page.screenshot(path=str(stem)+"-home.png",full_page=width>700,animations="disabled")
+            page.get_by_role("button",name="Approve").first.click()
+            page.get_by_text("Saved locally.",exact=True).wait_for()
+            page.get_by_role("button",name="Dismiss").first.click()
+            page.get_by_text("Dismissed.",exact=True).wait_for()
+            # Restore the disposable pending cards for the next screenshot.
+            populate_workspace(root)
+            page.goto(f"http://127.0.0.1:{port}/#recordings")
+            page.locator(".conversation > summary").first.wait_for()
+            page.screenshot(path=str(stem)+"-recordings.png",full_page=width>700,animations="disabled")
+            page.locator("#device-pill").click()
+            page.get_by_role("dialog",name="Diagnostics").wait_for()
+            page.screenshot(path=str(stem)+"-diagnostics.png",animations="disabled")
+            page.get_by_role("dialog",name="Diagnostics").get_by_role("button",name="Close").click()
+            if width == 390:
+                page.get_by_role("button", name="Raw segments", exact=True).click()
+                page.locator(".source-row").first.wait_for()
+                page.locator("[data-speed]").first.select_option("1.25")
+                page.get_by_text("Source chunks",exact=True).first.click()
+                page.get_by_role("button",name="Chunk 1 · 0:00").first.wait_for()
+                page.get_by_role("button", name="All", exact=True).click()
+                page.reload()
+                assert page.get_by_role("button",name="All",exact=True).get_attribute("aria-pressed") == "true"
+                assert page.get_by_role("button",name="Raw segments",exact=True).get_attribute("aria-pressed") == "true"
+                assert page.locator("[data-speed]").first.input_value() == "1.25"
+                page.goto(f"http://127.0.0.1:{port}/#settings")
+                page.get_by_role("heading",name="Privacy & retention").wait_for()
+                assert page.locator("#theme").input_value() == theme
+                assert page.get_by_role("button",name="Delete last 10 min").is_visible()
+                form = page.locator("#display-name-form")
+                form.get_by_label("Device display name").fill("Studio wearable")
+                form.get_by_role("button",name="Save").click()
+                page.locator("#device-pill").get_by_text("Studio wearable").wait_for()
+            page.close()
+            print("PASS workspace",width,theme,flush=True)
 
 
 def check_feedback_hint(browser, root, port):
@@ -133,7 +197,7 @@ def check_feedback_hint(browser, root, port):
     path.write_text(json.dumps(artifact), encoding="utf-8")
     page = browser.new_page()
     page.goto(f"http://127.0.0.1:{port}/#recordings")
-    button = page.locator('[data-transcript="synthetic-recording-1"]')
+    button = reveal_source(page,"synthetic-recording-1")
     dialog = page.locator("#transcript-dialog[open]")
     hint = dialog.get_by_text("Speaker confirmations changed. Re-run this recording for updated automatic labels.")
     button.click()

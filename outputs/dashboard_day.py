@@ -43,6 +43,11 @@ EVENTS = {
     "UPLOAD_REJECTED": "The PC could not accept this upload.",
 }
 SD_EVENTS = {"SD_UNAVAILABLE", "SD_CAPTURE_FAILED", "SD_SPACE_LOW"}
+UPLOAD_EVENTS = set(EVENTS) - SD_EVENTS - {
+    "LOW_BATTERY", "STORAGE_UNAVAILABLE", "PC_PROTOCOL_OLD", "SETTINGS_REVISION_REGRESSED",
+    "UNKNOWN_SETTINGS_REVISION", "INVALID_SIGNATURE", "DEVICE_MISMATCH",
+}
+AUTH_EVENTS = {"INVALID_SIGNATURE", "DEVICE_MISMATCH"}
 
 
 def describe_event(event, status, seen_at, last_upload):
@@ -53,9 +58,14 @@ def describe_event(event, status, seen_at, last_upload):
             and status.get("sd_free_bytes") is not None and status.get("last_error") not in SD_EVENTS
             and (code != "SD_SPACE_LOW" or status.get("storage_full") is False)
         )
+    elif event.get("device_id") and event.get("source") == "intake-status":
+        recovered = bool(code in AUTH_EVENTS and seen_at and seen_at > event["happened"])
     else:
-        recovered = bool(code in EVENTS and code not in {"LOW_BATTERY", "SETTINGS_REVISION_REGRESSED", "PC_PROTOCOL_OLD"}
-                         and last_upload and last_upload > event["happened"] and event.get("device_id"))
+        origin = event.get("source")
+        upload_event = (code in UPLOAD_EVENTS and origin not in {"intake-status", "intake-control"}
+                        or code in AUTH_EVENTS and origin in {"intake-upload", "device"})
+        recovered = bool(upload_event and last_upload and last_upload > event["happened"]
+                         and event.get("device_id"))
     return {**event, "description": EVENTS.get(code, code), "recovered": recovered,
             "active": bool(status and status.get("last_error") == code and not recovered)}
 
@@ -85,18 +95,18 @@ def group_conversations(recordings):
                     and start - active["end"] <= CONVERSATION_GAP_SECONDS):
                 active = {"id": rec["recording_id"], "device_id": device, "start": start,
                           "end": end, "seconds": 0, "speakers": [], "title": None, "speech": False,
-                          "recordings": [], "needs_review": False}
+                          "recordings": [], "needs_review": False, "processing": False}
                 groups.append(active)
             if trusted:
                 active["end"] = max(active["end"], end)
             active["recordings"].append(rec)
             active["seconds"] += rec["seconds"]
             for speaker in rec["speakers"]:
-                speaker = "Unknown" if speaker == "Speaker 1" else speaker
                 if speaker not in active["speakers"]:
                     active["speakers"].append(speaker)
             active["title"] = active["title"] or rec.get("title")
             active["speech"] |= rec["speech"] == "words"
+            active["processing"] |= rec.get("processing", False)
             active["needs_review"] |= rec.get("needs_review", False)
     for group in groups:
         if not group["title"]:

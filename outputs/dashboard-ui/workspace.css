@@ -161,3 +161,96 @@ main {max-width:1200px;padding:0 32px 48px}
 @media (prefers-reduced-motion:reduce) {
   *,*::before,*::after {animation:none!important;transition:none!important;scroll-behavior:auto!important}
 }
+
+/* Use the same safe viewport for the page, floating navigation, and dialogs. */
+:root {
+  --safe-top:env(safe-area-inset-top, 0px);
+  --safe-right:env(safe-area-inset-right, 0px);
+  --safe-bottom:env(safe-area-inset-bottom, 0px);
+  --safe-left:env(safe-area-inset-left, 0px);
+  --nav-edge:8px;
+}
+body {padding-top:var(--safe-top);padding-right:var(--safe-right);padding-bottom:var(--safe-bottom);padding-left:calc(var(--rail) + var(--safe-left))}
+.rail {left:var(--safe-left);top:var(--safe-top);bottom:var(--safe-bottom)}
+.skip:focus {top:calc(var(--safe-top) + 5px);left:calc(var(--safe-left) + 5px)}
+#primary-nav a {position:relative}
+.nav-count {display:grid;place-items:center;min-width:18px;height:18px;margin-left:auto;padding-inline:3px;border-radius:9px;background:var(--accent-solid);color:var(--on-accent);font-size:10px}
+.recording-date {display:flex;align-items:center;gap:7px;color:var(--muted)}
+dialog {max-width:calc(100vw - var(--safe-left) - var(--safe-right) - 16px);max-height:calc(100dvh - var(--safe-top) - var(--safe-bottom) - 16px)}
+#confirm,#transcript-dialog:not(.transcript-pane) {inset:var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left)}
+#diagnostics form button,.dialog-close button,#confirm .dialog-actions button {min-width:44px;min-height:44px}
+#diagnostics {
+  inset:calc(var(--safe-top) + 8px) calc(var(--safe-right) + 8px) calc(var(--safe-bottom) + 8px) auto;
+  width:min(480px,calc(100vw - var(--safe-left) - var(--safe-right) - 16px));
+  height:auto;max-width:none;padding:0;border:1px solid var(--border);
+  border-radius:16px;overflow:hidden;animation:none;
+}
+#diagnostics[open] {display:flex;flex-direction:column}
+#diagnostics .drawer-title {
+  position:relative;display:flex;justify-content:flex-start;flex:none;padding:10px 14px;gap:12px;
+  isolation:isolate;background:var(--bg-card);border-bottom:1px solid var(--border);touch-action:pan-x;
+}
+.diagnostic-scroll {min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 14px 16px}
+#diagnostics .drawer-controls {flex-wrap:wrap;margin-top:12px}
+#diagnostics .battery-pending {display:block}
+#diagnostics .battery-pending dd {display:none}
+#transcript-detail {max-height:calc(88dvh - var(--safe-top) - var(--safe-bottom) - 66px)}
+#transcript-dialog.transcript-pane[open] {inset:var(--safe-top) var(--safe-right) var(--safe-bottom) auto;height:auto}
+#transcript-dialog.transcript-pane #transcript-detail {max-height:calc(100dvh - var(--safe-top) - var(--safe-bottom) - 64px)}
+@media (max-width:760px) and (min-width:700px) {
+  body {padding-left:calc(50px + var(--safe-left))}
+}
+@media(max-width:699px) {
+  body {padding:var(--safe-top) var(--safe-right) calc(var(--safe-bottom) + max(78px, var(--phone-nav-height, 0px) + 16px)) var(--safe-left)}
+  main {min-width:0;padding-inline:12px}
+  .rail {
+    inset:auto calc(var(--safe-right) + var(--nav-edge)) calc(var(--safe-bottom) + var(--nav-edge)) calc(var(--safe-left) + var(--nav-edge));
+    width:auto;padding:4px;border:1px solid var(--border);border-radius:24px;background:var(--bg-card);
+    box-shadow:0 8px 22px var(--shadow);container-type:inline-size;
+  }
+  @supports(backdrop-filter:blur(20px)) {.rail {background:var(--glass);backdrop-filter:blur(20px)}}
+  .rail nav {grid-template-columns:repeat(6,minmax(0,1fr));gap:2px}
+  .rail nav a {min-width:44px;min-height:44px;border-radius:16px;white-space:nowrap}
+  .rail nav .rail-label {white-space:nowrap;font-size:9px}
+  .nav-count {position:absolute;top:1px;right:1px;margin:0}
+  @container (max-width:390px) {.rail nav .rail-label {display:none!important}}
+  @container (max-width:273px) {.rail nav {grid-template-columns:repeat(3,minmax(0,1fr))}}
+  :root[data-phone-nav=right] body {padding-right:calc(var(--safe-right) + 65px);padding-bottom:var(--safe-bottom)}
+  :root[data-phone-nav=right] .rail {
+    left:auto;right:calc(var(--safe-right) + var(--nav-edge));bottom:calc(var(--safe-bottom) + var(--nav-edge));top:auto;
+    width:48px;padding:0;border:0;background:none;box-shadow:none;backdrop-filter:none;
+    max-height:calc(100dvh - var(--safe-top) - var(--safe-bottom) - 16px);overflow:auto;scrollbar-width:none;
+  }
+  :root[data-phone-nav=right] .rail nav {grid-template-columns:1fr;gap:7px}
+  :root[data-phone-nav=right] .rail nav a {
+    width:48px;height:48px;border-radius:50%;border:1px solid var(--border);
+    background:var(--bg-elevated);box-shadow:inset 0 1px var(--glass-edge);
+  }
+  @supports(backdrop-filter:blur(20px)) {
+    :root[data-phone-nav=right] .rail nav a {background:var(--glass);backdrop-filter:blur(20px)}
+  }
+  :root[data-phone-nav=right] .rail nav a[aria-current=page] {background:var(--accent-soft);color:var(--accent)}
+  :root[data-phone-nav=right] .rail nav .rail-label {display:none!important}
+  :root[data-phone-nav=right] .nav-count {
+    min-width:8px;width:8px;height:8px;top:4px;right:5px;padding:0;font-size:0;
+  }
+  :root[data-phone-nav=right] .app-bar {flex-wrap:wrap}
+  :root[data-phone-nav=right] .device-pill {flex:none}
+  #diagnostics {left:calc(var(--safe-left) + 8px);width:auto}
+  #diagnostics .drawer-group dl div {grid-template-columns:minmax(0,1fr);gap:1px}
+  #diagnostics .drawer-group dl {gap:9px}
+  #transcript-dialog[open] {
+    inset:calc(var(--safe-top) + 8px) calc(var(--safe-right) + 8px) calc(var(--safe-bottom) + 8px) calc(var(--safe-left) + 8px);
+    width:auto;height:auto;margin:0;padding:0;border-radius:16px;max-height:none;
+  }
+  #transcript-detail {max-height:none}
+  .workspace-title p {overflow-wrap:anywhere}
+  .date-controls {max-width:100%}
+  .date-controls input {min-width:0;max-width:100%}
+  .brief-facts {grid-template-columns:repeat(auto-fit,minmax(min(82px,100%),1fr))}
+  .segmented {flex-wrap:wrap}
+  .device-pill .pill-name {max-width:68px}
+}
+@media(max-width:420px) {
+  :root[data-phone-nav=right] .app-bar {align-items:flex-start;flex-wrap:wrap}
+}

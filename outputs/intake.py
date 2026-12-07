@@ -100,15 +100,18 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
     register_routes(app, store, keys)
     active_uploads = 0
 
-    def log_failure(device, code):
+    def log_failure(device, code, source):
         with store.connect() as connection:
-            report_failure(connection, device, code, "intake")
+            report_failure(connection, device, code, source)
 
     @app.exception_handler(Rejected)
     async def rejected(request, exc):
         if request.url.path.startswith(("/v1/segments", "/v1/device/")):
             try:
-                await run_in_threadpool(log_failure, getattr(request.state, "device_id", None), exc.code)
+                path = request.url.path
+                source = ("intake-upload" if path.startswith("/v1/segments") else
+                          "intake-status" if path == "/v1/device/status" else "intake-control")
+                await run_in_threadpool(log_failure, getattr(request.state, "device_id", None), exc.code, source)
             except sqlite3.Error:
                 LOG.warning("Could not persist intake failure event")
         return JSONResponse({"error": {"code": exc.code, "message": str(exc)}}, status_code=exc.status,

@@ -27,7 +27,7 @@ from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
 from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, speaker_passages, stable_id
 from dashboard_review import alerts, retention
-from dashboard_day import approvals_for_day, describe_event, first_phrase, group_conversations, pending_proposals
+from dashboard_day import CONVERSATION_GAP_SECONDS, approvals_for_day, describe_event, first_phrase, group_conversations, pending_proposals
 from review_inbox import Decision, ManualRange, decide, digest, list_inbox, purge_sources, queue_range
 from hermes_handoff import LocalAdapter, set_paused as pause_handoff, sync as sync_handoff
 
@@ -268,7 +268,7 @@ class DayIndex:
                 else:
                     speech = "no_words"
         return {"device_id":row["device"],"recording_id":row["recording"],"timestamp":timestamp,
-                "boot":boot,"recording_number":number,"speech":speech,"partial":partial,"speakers":speakers,"title":title,
+                "boot":boot,"recording_number":number,"speech":speech,"processing":state in ("queued", "stub"),"partial":partial,"speakers":speakers,"title":title,
                 "upload_received":row["received"],"upload_expected":row["expected"],
                 "time_uncertain":row["recorded"] is None,"seconds":row["seconds"],
                 "bookmarks":bookmarks[:limit],"state":state,
@@ -289,18 +289,42 @@ class DayIndex:
                    LEFT JOIN intake.recording_annotations a ON a.device_id=s.device AND a.recording_id=s.recording
                    WHERE NOT EXISTS(SELECT 1 FROM intake.deleted_recordings d
                        WHERE d.device_id=s.device AND d.recording_id=s.recording)"""
-    def conversations(self, device, needs_review):
+    def conversations(self, device, needs_review, day):
         self.ensure()
+        lower, upper = local_bounds(day)
+        margin = CONVERSATION_GAP_SECONDS
+        left, right = lower-margin, upper+margin
+        overlap = """SELECT DISTINCT recording FROM span WHERE device=?
+                     AND start>=? AND start<? AND end>?"""
         with self.connect() as db:
-            rows = db.execute(self.recording_query + " AND s.device=?", (device,)).fetchall()
-            recordings = []
-            for rank, (row, _, _, _) in enumerate(recorded_order(rows)):
-                rec = self.recording(db, row, timestamp=row["recorded"], include_bookmarks=False)
-                rec["end"] = row["recorded_end"]
-                rec["order"] = rank
-                rec["needs_review"] = rec["recording_id"] in needs_review or rec["partial"] or rec["state"] == "failed"
-                recordings.append(rec)
-        return group_conversations(recordings)
+            ids = {row[0] for row in db.execute(overlap, (device,lower-MAX_SEGMENT_SECONDS,upper,lower))}
+            if not ids:
+                return [], ids
+            # Extend only when an included conversation can continue across a
+            # boundary. A chain spanning midnight retains its original sources.
+            while True:
+                candidates = """SELECT recording FROM session WHERE device=? AND started>=? AND started<?
+                                UNION """ + overlap
+                rows = db.execute(self.recording_query + " AND s.device=? AND s.recording IN (" + candidates + ")",
+                                  (device,device,left,right,device,left-MAX_SEGMENT_SECONDS,right,left)).fetchall()
+                recordings = []
+                for rank, (row, _, _, _) in enumerate(recorded_order(rows)):
+                    rec = self.recording(db, row, timestamp=row["recorded"], include_bookmarks=False)
+                    rec["end"] = row["recorded_end"]
+                    rec["order"] = rank
+                    rec["needs_review"] = rec["recording_id"] in needs_review or rec["partial"] or rec["state"] == "failed"
+                    recordings.append(rec)
+                groups = [group for group in group_conversations(recordings)
+                          if any(rec["recording_id"] in ids for rec in group["recordings"])]
+                trusted = [group for group in groups if group["end"] is not None]
+                extend_left = any(group["start"]-margin < left for group in trusted)
+                extend_right = any(group["end"]+margin >= right for group in trusted)
+                if not (extend_left or extend_right):
+                    return groups, ids
+                if extend_left:
+                    left = min(group["start"] for group in trusted)-2*margin
+                if extend_right:
+                    right = max(group["end"] for group in trusted)+2*margin
 
     def page(self, device, page, size):
         self.ensure()
@@ -774,7 +798,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
         approvals = approvals_for_day(pending, result["blocks"])
         trusted = [block for block in result["blocks"] if not block["uncertain"]]
         ids = {block["recording"] for block in trusted}
-        conversations = [group for group in day_index.conversations(device, set())
+        conversations = [group for group in day_index.conversations(device, set(), day)[0]
                          if any(rec["recording_id"] in ids for rec in group["recordings"])] if ids else []
         result.update(approvals=approvals[:3], approval_count=len(approvals),
                       adapter_offline=not (hermes_adapter and remote_origin) or retrying,
@@ -784,7 +808,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
 
     @app.get("/api/conversations/{device}")
     def conversations(device: Identifier, view: Literal["conversations", "raw"] = "conversations",
-                      filter: Literal["all", "speech", "review"] = "speech", page: int = 1):
+                      filter: Literal["all", "speech", "review"] = "speech", page: int = 1, day: date | None = None):
         if not 1 <= page <= 10000:
             raise Rejected(422, "INVALID_PAGE", "Choose a page between 1 and 10,000")
         review_ids = set()
@@ -792,17 +816,17 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             with store.connect() as connection:
                 items, _ = pending_proposals(store.root, connection, device)
             review_ids = {span["recording"] for item in items for span in item["sources"]}
-        groups = day_index.conversations(device, review_ids)
+        groups, day_ids = day_index.conversations(device, review_ids, day or date.today())
         if view == "raw":
-            rows = sorted((rec for group in groups for rec in group["recordings"]),
+            rows = sorted((rec for group in groups for rec in group["recordings"] if rec["recording_id"] in day_ids),
                           key=lambda rec: rec["order"])
             if filter == "speech":
-                rows = [rec for rec in rows if rec["speech"] == "words"]
+                rows = [rec for rec in rows if rec["speech"] == "words" or rec["processing"]]
             elif filter == "review":
                 rows = [rec for rec in rows if rec["needs_review"]]
         else:
-            rows = [group for group in groups if filter == "all" or group[
-                "speech" if filter == "speech" else "needs_review"]]
+            rows = [group for group in groups if filter == "all" or
+                    (group["speech"] or group["processing"] if filter == "speech" else group["needs_review"])]
         size = 25
         return {"items": rows[(page-1)*size:page*size], "has_more": len(rows) > page*size}
 
@@ -828,8 +852,8 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
         return {"saved": True}
 
     @app.get("/api/overview")
-    def overview(device: Identifier | None = None, page: int = 1):
-        if not 1 <= page <= 10000:
+    def overview(device: Identifier | None = None, page: int | None = None):
+        if page is not None and not 1 <= page <= 10000:
             raise Rejected(422,"INVALID_PAGE","Choose a page between 1 and 10,000")
         requested = device
         today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -858,7 +882,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             purges = connection.execute("SELECT device_id,recording_id FROM deleted_recordings WHERE purged=0 LIMIT 50").fetchall()
             days = connection.execute("SELECT retention_days FROM dashboard_policy WHERE id=1").fetchone()[0]
         requested = requested if requested is not None else (cards[0]["id"] if cards else None)
-        recordings, more = day_index.page(requested,page,50)
+        recordings, more = day_index.page(requested,page,50) if page is not None else ([], False)
         by_device = {card["id"]: card for card in cards}
         events = []
         for row in failures:

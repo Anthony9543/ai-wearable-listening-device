@@ -113,6 +113,28 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(describe_event(sd,{"sd_free_bytes":800},11,None)["recovered"])
         unknown = describe_event({**event,"code":"UNRECOGNIZED_CODE"},None,None,None)
         self.assertEqual(unknown["description"],"UNRECOGNIZED_CODE")
+        ambiguous={**event,"code":"INVALID_SIGNATURE","source":"intake"}
+        self.assertFalse(describe_event(ambiguous,None,11,11)["recovered"])
+        self.assertFalse(describe_event({**ambiguous,"source":"intake-status"},None,9,11)["recovered"])
+        self.assertTrue(describe_event({**ambiguous,"source":"intake-status"},None,11,None)["recovered"])
+        self.assertTrue(describe_event({**ambiguous,"source":"intake-upload"},None,9,11)["recovered"])
+        settings={**event,"code":"SETTINGS_REVISION_REGRESSED","source":"device"}
+        self.assertFalse(describe_event(settings,None,11,11)["recovered"])
+
+    def test_day_window_retains_an_entire_midnight_chain(self):
+        with TemporaryDirectory() as temp:
+            root=Path(temp)
+            store=Store(root)
+            today=date(2026,12,7)
+            midnight=datetime.combine(today,time()).timestamp()
+            for id, offset in (("history",-4000),("first",-200),("second",-100),("third",2),("fourth",104)):
+                seed_recording(store,id,midnight+offset,words="Synthetic spoken phrase")
+            with TestClient(create_app(root),base_url=ORIGIN) as client:
+                groups=client.get(f"/api/conversations/{DEVICE}",params={"day":today.isoformat()}).json()["items"]
+                self.assertEqual([[rec["recording_id"] for rec in g["recordings"]] for g in groups],
+                                 [["first","second","third","fourth"]])
+                raw=client.get(f"/api/conversations/{DEVICE}",params={"day":today.isoformat(),"view":"raw"}).json()["items"]
+                self.assertEqual({rec["recording_id"] for rec in raw},{"third","fourth"})
 
     def test_day_filters_timeline_decisions_and_source_bytes(self):
         with TemporaryDirectory() as temp:
@@ -122,6 +144,9 @@ class WorkspaceTests(unittest.TestCase):
             midnight=datetime.combine(today,time()).timestamp()
             source=seed_recording(store,"boundary",midnight-2,5,words="Prepare the synthetic checklist")
             seed_recording(store,"silent",midnight+3600)
+            seed_recording(store,"queued",midnight+5400)
+            with store.connect() as db:
+                db.execute("UPDATE recordings SET done_revision=0,result_engine=NULL WHERE recording_id='queued'")
             next_source=seed_recording(store,"followup",midnight+7200,5,words="Send the synthetic plan",speaker="Anthony")
             seed_recording(store,"foreign",midnight+7200,device="different")
             add_approvals(root,[source,next_source],midnight+7400)
@@ -140,12 +165,17 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertNotIn("silent",{block["recording"] for block in result["speech_blocks"]})
                 empty=day(today-timedelta(days=5))
                 self.assertEqual((empty["conversation_count"],empty["speech_blocks"],empty["approvals"]),(0,[],[]))
-                endpoint=f"/api/conversations/{DEVICE}"
+                endpoint=f"/api/conversations/{DEVICE}?day={today.isoformat()}"
                 with_speech=client.get(endpoint).json()["items"]
-                self.assertEqual({r["id"] for r in with_speech},{"boundary","followup"})
-                self.assertEqual(len(client.get(endpoint,params={"filter":"all"}).json()["items"]),3)
-                self.assertEqual(len(client.get(endpoint,params={"filter":"review"}).json()["items"]),2)
-                raw=client.get(endpoint,params={"view":"raw","filter":"all"}).json()["items"]
+                self.assertEqual({r["id"] for r in with_speech},{"boundary","followup","queued"})
+                self.assertEqual(next(r["speakers"] for r in with_speech if r["id"]=="boundary"),["Speaker 1"])
+                self.assertEqual(len(client.get(endpoint+"&filter=all").json()["items"]),4)
+                self.assertEqual(len(client.get(endpoint+"&filter=review").json()["items"]),2)
+                raw=client.get(endpoint+"&view=raw&filter=all").json()["items"]
+                processing=next(row for row in raw if row["recording_id"]=="queued")
+                self.assertTrue(processing["processing"])
+                self.assertEqual(client.get("/api/overview").json()["recordings"],[])
+                self.assertTrue(client.get("/api/overview?page=1").json()["recordings"])
                 self.assertNotIn("foreign",{r["recording_id"] for r in raw})
                 for action, item in (("keep",yesterday["approvals"][0]),("dismiss",result["approvals"][0])):
                     url=f"/api/inbox/{DEVICE}/{item['window']}/{item['id']}"

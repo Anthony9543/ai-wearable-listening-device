@@ -2,7 +2,9 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import shutil
 import threading
 import time
 import tempfile
@@ -14,7 +16,23 @@ import uvicorn
 from dashboard import create_app
 from fake_device import changed, free_port, segment
 from protocol import parse_metadata
-from storage import Store, stable_id
+from storage import Store, speaker_feedback_hash, stable_id
+
+
+def find_chrome(env=None, which=shutil.which, exists=os.path.isfile):
+    env = os.environ if env is None else env
+    override = env.get("WEARABLE_CHROME_PATH")
+    if override and exists(override):
+        return override
+    for name in ("chrome", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        path = which(name)
+        if path:
+            return path
+    for prefix in ("C:/Program Files", "C:/Program Files (x86)"):
+        path = prefix + "/Google/Chrome/Application/chrome.exe"
+        if exists(path):
+            return path
+    return None
 
 
 def seed(root):
@@ -41,7 +59,7 @@ def seed(root):
                 (flavor,(folder/"transcript.json").relative_to(root).as_posix(),identifier))
 
 
-def run(root,dest,webkit=False):
+def run(root,dest,webkit=False,chrome=None):
     port=free_port()
     seed(root)
     server=uvicorn.Server(uvicorn.Config(create_app(root,port=port),host="127.0.0.1",port=port,log_level="error"))
@@ -53,7 +71,7 @@ def run(root,dest,webkit=False):
         assert server.started
         with sync_playwright() as pw:
             browser=(pw.webkit.launch() if webkit else pw.chromium.launch(
-                executable_path="C:/Program Files/Google/Chrome/Application/chrome.exe"))
+                executable_path=chrome))
             sizes=((375,812),) if webkit else ((360,800),(375,812),(430,932),(820,1180),(1280,800),(2560,1440))
             for width,height in sizes:
                 page=browser.new_page(viewport={"width":width,"height":height},color_scheme="dark")
@@ -94,10 +112,46 @@ def run(root,dest,webkit=False):
                 assert not errors,errors
                 page.close()
                 print("PASS viewport",suffix,flush=True)
+            check_feedback_hint(browser, root, port)
             browser.close()
     finally:
         server.should_exit=True
         thread.join(10)
+
+
+def check_feedback_hint(browser, root, port):
+    store = Store(root)
+    pcm, raw = segment("synthetic-confirmation", complete=False)
+    metadata = parse_metadata(raw)
+    store.put(metadata, raw, pcm)
+    with store.connect() as db:
+        current = db.execute("SELECT result_path FROM recordings WHERE recording_id='synthetic-recording-1'").fetchone()[0]
+    path = root / current
+    artifact = json.loads(path.read_text(encoding="utf-8"))
+    artifact["speaker_feedback_hash"] = speaker_feedback_hash(())
+    artifact["speaker_feedback_sampled_at"] = 1
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    page = browser.new_page()
+    page.goto(f"http://127.0.0.1:{port}/#recordings")
+    button = page.locator('[data-transcript="synthetic-recording-1"]')
+    dialog = page.locator("#transcript-dialog[open]")
+    hint = dialog.get_by_text("Speaker confirmations changed. Re-run this recording for updated automatic labels.")
+    button.click()
+    dialog.wait_for()
+    assert hint.count() == 0
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    span = artifact["utterances"][0]
+    with store.connect() as db:
+        db.execute("""UPDATE recordings SET done_revision=revision,result_engine='faster-whisper',result_path=?
+                      WHERE recording_id='synthetic-confirmation'""", (current,))
+        db.execute("INSERT INTO recording_annotations VALUES (?,?,?)",
+                   (metadata.device_id, metadata.recording_id, json.dumps({
+                       "anthony_passages": [span], "speaker_feedback_changed_at": 2,
+                   })))
+    button.click()
+    hint.wait_for()
+    page.close()
+    print("PASS speaker feedback hint appears after a newer confirmation", flush=True)
 
 
 if __name__=="__main__":
@@ -105,6 +159,10 @@ if __name__=="__main__":
     parser.add_argument("dest",type=Path)
     parser.add_argument("--webkit",action="store_true")
     args=parser.parse_args()
+    chrome = None if args.webkit else find_chrome()
+    if not args.webkit and chrome is None:
+        print("SKIP: Chrome not found. Set WEARABLE_CHROME_PATH to a Chrome executable or add chrome to PATH.")
+        raise SystemExit(0)
     args.dest.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="wearable-layout-") as directory:
-        run(Path(directory),args.dest,args.webkit)
+        run(Path(directory),args.dest,args.webkit,chrome=chrome)

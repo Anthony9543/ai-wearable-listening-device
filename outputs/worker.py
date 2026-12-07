@@ -218,6 +218,7 @@ def process(store, job, segments, model, labeler=None, rules=None, vad=None, pre
     engine = "stub" if model is None else "speech-preview" if preview else "faster-whisper"
     artifact = folder / f"{prefix}.{engine}.json"
     stitch(store, segments, wav)
+    feedback_sampled_at = time.time()
     if labeler is not None and model is not None and labeler.adapt_confirmed_speaker:
         labeler.use_confirmed_feedback(store, device, recording)
     if model is None:
@@ -231,6 +232,7 @@ def process(store, job, segments, model, labeler=None, rules=None, vad=None, pre
         transcript = label_transcript(assemble(segments, analyses), wav, labeler)
     if labeler is not None and labeler.feedback_hash is not None:
         transcript["speaker_feedback_hash"] = labeler.feedback_hash
+        transcript["speaker_feedback_sampled_at"] = feedback_sampled_at
     transcript["moments"] = [] if preview else select_moments(transcript["utterances"], rules if rules is not None else load_rules())
     # Local Qwen may later turn utterances into data-only proposals.
     gaps = segment_gaps(segments)

@@ -20,6 +20,8 @@ class Services:
         self.events = []
         self.invalid_pair = False
         self.probe_fails = False
+        self.startup_schema_change = False
+        self.shutdown_resources = ("127.0.0.1", "8765", "8766")
 
     def capture(self):
         self.events.append("capture")
@@ -39,6 +41,8 @@ class Services:
         if self.fixture.git.sha() == self.fixture.target:
             with closing(sqlite3.connect(self.fixture.data / "intake.sqlite3")) as db, db:
                 db.execute("INSERT INTO fixture VALUES (2)")
+                if self.startup_schema_change:
+                    db.execute("CREATE TABLE startup_only (id INTEGER)")
 
     def verify(self):
         if self.invalid_pair and self.fixture.git.sha() == self.fixture.target:
@@ -63,6 +67,7 @@ class DeploymentSmoke(unittest.TestCase):
         self.write("README.md", "Original README\n")
         self.write("outputs/dashboard-ui/manifest.webmanifest", "{}")
         self.old = self.commit()
+        self.write("outputs/wait_for_shutdown.py", "# synthetic shutdown probe\n")
         self.write("AGENTS.md", "Incoming instructions\n")
         self.write("collision.txt", "Incoming text\n")
         self.write("README.md", "Target README\n")
@@ -217,15 +222,40 @@ def inbox_db(root):
 
     def test_no_schema_change_keeps_new_rows_and_saves_copy(self):
         self.services.invalid_pair = True
-        with closing(sqlite3.connect(self.data / "dashboard-days.sqlite3")) as d, d:
-            d.execute("CREATE TABLE added (value INTEGER)")
-        with closing(sqlite3.connect(self.data / "after-dock.sqlite3")) as d, d:
-            d.execute("CREATE TABLE reviews (id INTEGER)")
+        self.seed_rehearsal_schema()
         self.assertFalse(self.execute(health=self.health))
         self.assertEqual(self.git.sha(), self.old)
         self.assertEqual(self.rows(), [(1,), (2,)])
         self.assert_failed_target_rows()
         self.assertIn("Keeping current databases", self.log)
+
+    def seed_rehearsal_schema(self):
+        with closing(sqlite3.connect(self.data / "dashboard-days.sqlite3")) as d, d:
+            d.execute("CREATE TABLE added (value INTEGER)")
+        with closing(sqlite3.connect(self.data / "after-dock.sqlite3")) as d, d:
+            d.execute("CREATE TABLE reviews (id INTEGER)")
+
+    def test_startup_schema_change_restores_even_without_rehearsal_change(self):
+        self.services.invalid_pair = True
+        self.services.startup_schema_change = True
+        self.seed_rehearsal_schema()
+        self.assertFalse(self.execute(health=self.health))
+        self.assertIn("schema changed: no", self.log)
+        self.assert_rolled_back()
+        self.assert_failed_target_rows()
+        self.assertNotIn("startup_only", {entry[1] for entry in deploy.db_schema(self.data / "intake.sqlite3")})
+        self.assertIn("startup_only", {entry[1] for entry in deploy.db_schema(
+            self.backup / "failed-target-databases/intake.sqlite3")})
+
+    def test_missing_target_probe_fails_before_stop(self):
+        self.git.checkout(self.target)
+        self.git.call("rm", "outputs/wait_for_shutdown.py")
+        self.target = self.commit()
+        self.git.call("update-ref", "refs/remotes/origin/main", self.target)
+        self.git.checkout(self.old)
+        self.assertFalse(self.execute(health=self.health))
+        self.assertEqual(self.services.events, [])
+        self.assertIn("Verify target shutdown probe exists failed", self.log)
 
     def test_stop_failure_still_attempts_restart(self):
         with patch.object(self.services, "stop", side_effect=deploy.DeployError("Stop refused")):
@@ -316,6 +346,7 @@ def inbox_db(root):
                          {k:v for k,v in after.items() if k.suffix not in {".sqlite3-shm", ".sqlite3-wal"}})
         self.assertEqual(self.services.events, ["capture"])
         self.assertFalse((self.backup / "databases").exists())
+        self.assertIn("Shutdown probe: intake 127.0.0.1:8765; dashboard 127.0.0.1:8766", self.log)
 
 
 class SubprocessDiagnostics(unittest.TestCase):
@@ -378,7 +409,7 @@ class WindowsInventoryChecks(unittest.TestCase):
         self.tasks = [
             {"name": name, "state": "Running", "exe": r"C:\venv\pythonw.exe",
              "directory": str(self.cfg.live_repo),
-             "arguments": f'service{i}.py --data-dir "{self.cfg.data_dir}" --host 127.0.0.1'}
+             "arguments": f'service{i}.py --data-dir "{self.cfg.data_dir}" --host 127.0.0.1 --port={8766 if i == 1 else 8765}'}
             for i, name in enumerate(self.cfg.tasks)
         ]
         task = self.tasks[0]
@@ -444,6 +475,25 @@ class WindowsInventoryChecks(unittest.TestCase):
             self.assertEqual(self.service.python(), task_python)
         self.assertEqual([call.args[0][0] for call in run.call_args_list],
                          [str(configured), str(task_python)])
+
+    def test_capture_validates_shutdown_host_and_ports(self):
+        original = self.tasks[0]["arguments"]
+        self.tasks[0]["arguments"] = original.replace(" --host 127.0.0.1", "")
+        with self.assertRaisesRegex(deploy.DeployError, "shutdown-probe host"):
+            self.capture()
+        self.tasks[0]["arguments"] = original.replace(" --port=8765", "")
+        with self.assertRaisesRegex(deploy.DeployError, "shutdown-probe port"):
+            self.capture()
+
+    def test_probe_failure_reports_only_expected_resources(self):
+        self.capture()
+        stderr = (f"Shutdown timed out. Still unavailable: 127.0.0.1:8765, after-dock.lock, {SECRET}").encode()
+        result = deploy.subprocess.CompletedProcess([], 1, b"", stderr)
+        with patch.object(deploy.subprocess, "run", return_value=result):
+            with self.assertRaises(deploy.DeployError) as error:
+                self.service.shutdown_probe(Path(sys.executable))
+        self.assertIn("Still unavailable: 127.0.0.1:8765, after-dock.lock", str(error.exception))
+        self.assertNotIn(SECRET, str(error.exception))
 
     def test_shutdown_probe_uses_intake_task_host_and_target_script(self):
         self.capture()

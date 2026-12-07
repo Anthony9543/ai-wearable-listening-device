@@ -7,7 +7,7 @@ import wave
 from fastapi.testclient import TestClient
 import numpy as np
 
-from dashboard import create_app
+from dashboard import create_app, transcript
 from speaker_labels import RATE, SpeakerLabeler, Turn, unit
 from storage import Store
 
@@ -60,6 +60,18 @@ def run(root):
         labeler.refine_passages(np.full(RATE * 2, amplitude), [passage], turns)
         return passage
 
+    for engine, provisional, speaker, expected in (
+        ("speech-preview", False, None, "Unknown"),
+        ("faster-whisper", False, None, "Speaker 1"),
+        ("faster-whisper", True, None, "Unknown"),
+        ("speech-preview", True, "Other 1", "Other 1"),
+    ):
+        fixture = root / f"unlabeled-{engine}-{provisional}-{speaker}.json"
+        fixture.write_text(json.dumps({"provisional": provisional,
+                                       "utterances": [{**SPANS[0], "speaker": speaker}]}), encoding="utf-8")
+        row = {"result_path": fixture.name, "result_engine": engine}
+        assert transcript(store, row, {})[0]["speaker"] == expected, (engine, provisional, expected)
+
     with TestClient(create_app(root), base_url=ORIGIN) as client:
         path = url("one", "speaker-feedback")
         assert client.put(path, json=SPANS[0]).status_code == 403
@@ -82,6 +94,10 @@ def run(root):
         artifact.write_text(json.dumps({**json.loads(artifact.read_text(encoding="utf-8")),
                                        "speaker_feedback_hash": labeler.feedback_hash}), encoding="utf-8")
         assert not client.get(url("fresh", "transcript")).json()["speaker_feedback_stale"]
+        saved_artifact = json.loads(artifact.read_text(encoding="utf-8"))
+        artifact.write_text(json.dumps({**saved_artifact, "speaker_feedback_hash": "legacy-hash"}), encoding="utf-8")
+        assert not client.get(url("fresh", "transcript")).json()["speaker_feedback_stale"]
+        artifact.write_text(json.dumps(saved_artifact), encoding="utf-8")
         other = Turn(0, 1.5, 1, "Other 1")
         assert classify(1, turns=[other])["speaker"] == "Unknown"
         assert classify(1, "Other 1", [other])["speaker"] == "Other 1"

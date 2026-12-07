@@ -8,6 +8,7 @@ Start with the [development workflow](DEVELOPMENT.md) for project status and age
 
 ## Layout
 
+- [Resume development](DEVELOPMENT.md) covers the architecture, verified checkpoint, and deployment gates.
 - [PC services and setup](outputs/README.md) covers the intake, wire contract, worker, dashboard, and offline speaker labeling.
 - [Firmware](outputs/firmware/README.md) contains the secure synthetic and status-capable sketches, their example headers, and the local provisioning script.
 - [Dashboard UI](outputs/dashboard-ui/) contains the browser assets served by the PC dashboard.

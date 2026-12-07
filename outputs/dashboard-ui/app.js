@@ -61,11 +61,10 @@ const duration = seconds => Math.floor(seconds/60)+':'+String(Math.floor(seconds
 const badge = (label, style='') => '<span class="badge '+style+'">'+escape(label)+'</span>';
 const number = (n, unit) => n == null ? '—' : n + unit;
 const header = (label, glyph, extra='') => '<div class="panel-head"><div class="title">'+icon(glyph)+'<h2>'+label+'</h2></div>'+extra+'</div>';
-const stat = (label, value, note) => '<div class="stat"><span class="label">'+label+'</span><strong>'+escape(value)+'</strong><small>'+escape(note)+'</small></div>';
 const keyPath = (d,r) => '/api/recordings/'+encodeURIComponent(d)+'/'+encodeURIComponent(r);
 const tx = [8,20,28,34,44,52,60,68,74,76,78];
 const views = {
-  home:['Daily overview','Home',''],
+  home:['Your day','Home',''],
   recordings:['Recordings','Recordings','Listen to your recordings and review their transcripts.'],
   moments:['Moments','Moments','Review passages matched by your local keyword rules.'],
   inbox:['Review inbox','Review inbox','Read drafts and plans from a dock session or a time range.'],
@@ -92,62 +91,141 @@ async function refresh() {
   if(id!==loadId)return;
   data=next;
   if (!data.devices.some(d=>d.id===selected)) selected = data.devices[0]?.id;
-  selector.innerHTML = data.devices.map(d=>'<option value="'+escape(d.id)+'"'+(d.id===selected?' selected':'')+'>'+escape(d.id)+'</option>').join('');
+  selector.innerHTML = data.devices.map(d=>'<option value="'+escape(d.id)+'"'+(d.id===selected?' selected':'')+'>'+escape(deviceName(d))+'</option>').join('');
   selector.hidden = data.devices.length === 0;
   dayCache.clear();
   render();
   pollStatus();
 }
 function getDevice() {return data.devices.find(d=>d.id===selected);}
-function overview(device) {
-  const s = device?.status;
-  const dock = s ? badge(s.docked?'Docked':'Undocked',s.docked?'good':'') : badge('No report');
-  const charge = ({charging:'Charging',done:'Full',fault:'Fault',not_docked:'Undocked',bench:'Bench (USB)'})[s?.charge_state]
-    || (s?.charging==null?'Unknown':s.charging?'Charging':'Idle');
-  const worker = data.worker;
-  const workerLabel = {paused:'Paused',running:'Running',offline:'Offline'}[worker.state];
-  const issues = data.failures.filter(entry=>entry.device_id===selected||entry.device_id==null).slice(0,4).map(entry=>
-    '<div class="fail-row"><code>'+escape(entry.code)+'</code><span>'+escape(entry.source)+' · '+escape(stamp(entry.happened))+'</span></div>').join('');
-  const purges = data.purge_pending.map(entry=>'<div class="fail-row"><span>Delete pending · '+escape(entry.recording_id)+'</span><button data-purge="'+escape(entry.recording_id)+'" data-device="'+escape(entry.device_id)+'">Retry deletion</button></div>').join('');
-  return '<div class="overview"><section class="panel">'+header('Device status','device',dock)
-    +'<div class="stats">'+stat('Battery',s?.bench?'Bench (USB)':number(s?.battery_pct,'%'),s?.bench?'USB power · no battery reading':s?.undocked_battery_mv!=null
-      ? (s.undocked_battery_mv/1000).toFixed(2)+' V undocked'+(s.battery_mv!=null?' · '+(s.battery_mv/1000).toFixed(2)+' V docked':'')
-      : s?.battery_mv==null?'Battery sense unavailable':(s.battery_mv/1000).toFixed(2)+' V'+(s.under_charge?' docked':'')+' · ADC '+(s.battery_adc_mv??'—')+' mV')+
-    stat('SD free',s?.sd_free_bytes==null?'—':(s.sd_free_bytes/2**30).toFixed(1)+' GiB','microSD storage')+
-    stat('Wi-Fi signal',number(s?.rssi_dbm,' dBm'),'Last reported RSSI')+'</div>'
-    +'<div class="details"><span>Recording <strong>'+escape(!s?'Unknown':s.recording_enabled?(s.recording_active?'On · capturing':'On · ready'):'Off')+'</strong></span><span>Charging <strong>'+charge+'</strong></span><span>Firmware <strong>'+escape(s?.firmware_version)+'</strong></span><span>Last seen <strong>'+escape(stamp(device?.seen_at))+'</strong></span>'
-    +'<span id="effective-tx"></span><span id="last-reset" hidden></span></div></section>'
-    +'<section class="panel">'+header('Sync & worker','sync',badge(workerLabel,worker.state==='running'?'good':worker.state==='paused'?'warn':''))
-    +(s?.drain_total!=null?'<p class="hint">'+count(s.drain_processed)+' of '+count(s.drain_total)+
-        ' chunks processed · '+count(s.speech_processed)+' likely speech processed · '+
-        count(s.speech_pending)+' likely speech pending</p>':'')
-    +'<div class="sync-values"><span><strong>'+count(s?.queue_count)+'</strong> on device</span><span><strong>'+count(device?.today)+'</strong> uploaded today</span><span>Last upload <strong>'+escape(clock(device?.last_upload))+'</strong></span></div>'
-    +'<div class="failures"><p class="hint" id="rejected-count" hidden></p>'
-    +(issues||'<p class="hint">No recent upload failures</p>')+purges+'</div><div class="settings-foot"><button id="worker-control">'+(worker.paused?'Resume worker':'Pause worker')+'</button></div></section></div>'+reviewOverview(device);
+function remember(key, value) {
+  try {
+    if (value === undefined) return localStorage.getItem('wearable-'+key);
+    localStorage.setItem('wearable-'+key, value);
+  } catch {}
 }
-function recordings() {
-  let lastDay;
-  let rows = '';
-  for (const rec of data.recordings.filter(r=>r.device_id===selected)) {
-    const day = rec.timestamp==null?'Date unknown':dates.format(new Date(rec.timestamp*1000));
-    if (lastDay!==day) rows += '<div class="day-title">'+escape(day)+'</div>';
-    lastDay = day;
-    const audio = keyPath(rec.device_id,rec.recording_id)+'/audio';
-    const speechLabel = {words:'Words transcribed',no_speech:'No speech detected',no_words:'No words transcribed'}[rec.speech];
-    const label = rec.upload_expected > rec.upload_received && rec.state==='queued' ? 'Uploading '+rec.upload_received+'/'+rec.upload_expected : {'faster-whisper':rec.partial?'Partial transcript':'Transcribed','speech-preview':'Speech preview',stub:'Stub',queued:'Queued',failed:'Failed'}[rec.state] || 'Queued';
-    const marks = rec.bookmarks.map(t=>'<button data-mark="'+t+'" '+(rec.playable?'':'disabled')+' title="Seek to bookmark">'+duration(t)+'</button>').join('');
-    rows += '<article class="track" data-recording="'+escape(rec.recording_id)+'"><div title="'+escape(rec.recording_id)+'"><strong>'+escape((rec.timestamp==null?'Time unknown':clock(rec.timestamp))+' · '+lengthLabel(rec.seconds)+(rec.boot!=null?' · boot '+rec.boot+' #'+rec.recording_number:''))+'</strong>'+(rec.time_uncertain?'<small>Time approximate</small>':'')+(rec.speakers?.length?'<small class="recording-speakers">'+escape(rec.speakers.join(', '))+'</small>':'')+(rec.tag?'<small class="review-tag">'+escape(rec.tag)+'</small>':'')+'</div><span class="metric">'+lengthLabel(rec.seconds)+'</span>'
-      +'<div>'+badge(label,rec.state==='failed'?'error':rec.state==='queued'?'warn':'')+(speechLabel?badge(speechLabel,rec.speech==='words'?'good':''):'')+'</div>'+
-      '<div class="marks" aria-label="Bookmarks">'+(marks||'<small>No bookmarks</small>')+'</div>'+
-      (rec.playable?'<audio controls preload="none" src="'+escape(audio)+'" aria-label="Play '+escape(rec.recording_id)+'"></audio>':'<small>'+(rec.pruned?'Audio expired':'WAV pending')+'</small>')+
-      '<div class="row-actions"><button data-transcript="'+escape(rec.recording_id)+'">Review</button><button '+(rec.pruned?'disabled ':'')+'data-rerun="'+escape(rec.recording_id)+'">Re-run speech filter</button><button class="danger" data-delete="'+escape(rec.recording_id)+'">Delete</button></div></article>';
+function deviceName(device) {
+  return device ? remember('name-'+device.id) || 'Wearable' : 'Wearable';
+}
+function audioPlayer(rec, preload='none', query='') {
+  const speed=Number(remember('playback-speed') || 1);
+  return '<div class="player"><audio controls controlsList="nodownload noplaybackrate" preload="'+preload+
+    '" src="'+escape(keyPath(rec.device_id,rec.recording_id)+'/audio'+query)+'" aria-label="Recording audio"></audio>'+
+    '<label class="speed"><span class="sr-only">Playback speed</span><select data-speed>'+
+    [.75,1,1.25,1.5,2].map(n=>'<option value="'+n+'"'+(n===speed?' selected':'')+'>'+n+'×</option>').join('')+
+    '</select></label></div>';
+}
+document.addEventListener('loadedmetadata',event=>{
+  if(event.target.matches('audio')) event.target.playbackRate=Number(remember('playback-speed')||1);
+},true);
+document.addEventListener('change',event=>{
+  if(!event.target.matches('[data-speed]'))return;
+  remember('playback-speed',event.target.value);
+  document.querySelectorAll('audio').forEach(audio=>{audio.playbackRate=Number(event.target.value);});
+  document.querySelectorAll('[data-speed]').forEach(select=>{select.value=event.target.value;});
+});
+let recordingFilter = ['all','speech','review'].includes(remember('recording-filter')) ? remember('recording-filter') : 'speech';
+let recordingView = remember('recording-view')==='raw'?'raw':'conversations', recordingRequest=0;
+function rawRow(rec, inline=false) {
+  const id=escape(rec.recording_id);
+  const label=rec.title || (rec.timestamp==null?'Recording · Time unknown':'Recording at '+clock(rec.timestamp));
+  const speech={words:'With speech',no_words:'No words transcribed',no_speech:'No speech detected'}[rec.speech];
+  const progress=rec.state==='failed'?'Needs attention':rec.state==='queued'&&rec.upload_expected>rec.upload_received?
+    'Uploading '+rec.upload_received+'/'+rec.upload_expected:rec.state==='queued'?'Waiting for transcript':rec.partial?'Partial transcript':null;
+  return '<article class="source-row"><div class="source-head"><div><strong title="'+id+'">'+escape(inline?
+    (rec.timestamp==null?'Source recording':clock(rec.timestamp)):label)+'</strong>'+
+    '<div class="row-meta">'+(!inline&&rec.timestamp!=null?escape(stamp(rec.timestamp))+' · ':'')+lengthLabel(rec.seconds)+
+    (rec.speakers?.length?' · '+escape(rec.speakers.map(s=>s==='Speaker 1'?'Unknown':s).join(', ')):'')+
+    (speech?'</div>'+badge(speech):'</div>')+(progress?badge(progress,'warn'):'')+'</div>'+
+    '<div class="source-actions"><button data-transcript="'+id+'">Transcript</button>'+
+    '<details class="row-menu"><summary aria-label="Recording actions" title="Recording actions">···</summary><div>'+
+    '<button '+(rec.pruned?'disabled ':'')+'data-rerun="'+id+'">Re-run speech filter</button>'+
+    (rec.playable?'<a download href="'+escape(keyPath(rec.device_id,rec.recording_id)+'/audio')+'">Export WAV</a>':'')+
+    '<button data-delete="'+id+'">Delete</button></div></details></div></div>'+
+    (rec.playable?audioPlayer(rec):'<small class="hint">'+(rec.pruned?'Audio expired':'Audio not ready')+'</small>')+
+    (inline?'<div class="inline-transcript" data-inline="'+id+'"><p class="hint">Loading transcript…</p></div>':
+    '<details class="source-chunks"><summary>Source chunks</summary><div data-chunks="'+id+'"></div></details>')+'</article>';
+}
+function conversationRow(group) {
+  const label=group.start==null?'Time unknown':stamp(group.start);
+  return '<details class="conversation" data-conversation="'+escape(group.id)+'"><summary>'+
+    '<span class="conversation-mark">'+icon('wave')+'</span><div class="conversation-copy"><strong>'+escape(group.title)+'</strong>'+
+    '<span class="row-meta">'+escape(label)+' · '+lengthLabel(group.seconds)+' · '+escape(group.speakers.join(', '))+'</span></div>'+
+    '<span class="conversation-meta">'+(group.speech?badge('With speech'):'')+(group.needs_review?badge('Needs review','warn'):'')+
+    icon('next')+'</span></summary><div class="conversation-sources">'+group.recordings.map(rec=>rawRow(rec,true)).join('')+'</div></details>';
+}
+async function renderRecordings() {
+  const generation=++recordingRequest, device=selected;
+  content.innerHTML='<div class="recording-toolbar"><div class="segmented" aria-label="Recording filter">'+
+    Object.entries({all:'All',speech:'With speech',review:'Needs review'}).map(([key,title])=>
+      '<button data-recording-filter="'+key+'" aria-pressed="'+(key===recordingFilter)+'">'+title+'</button>').join('')+
+    '</div><div class="segmented mode" aria-label="Recording view">'+
+    Object.entries({conversations:'Conversations',raw:'Raw segments'}).map(([key,title])=>
+      '<button data-recording-view="'+key+'" aria-pressed="'+(key===recordingView)+'">'+title+'</button>').join('')+
+    '</div></div><section class="panel recording-list" id="recording-list" aria-busy="true"><p class="hint">Loading recordings…</p></section>';
+  try {
+    const result=device?await api('/api/conversations/'+encodeURIComponent(device)+'?view='+recordingView+
+      '&filter='+recordingFilter+'&page='+page):{items:[],has_more:false};
+    if(generation!==recordingRequest||viewName()!=='recordings')return;
+    const mount=byId('recording-list');
+    mount.innerHTML=result.items.map(row=>recordingView==='raw'?rawRow(row):conversationRow(row)).join('')||
+      '<p class="empty">'+(recordingFilter==='speech'?'No recordings with transcribed speech. Select All to see every recording.':
+        recordingFilter==='review'?'No recordings need review.':'No recordings yet. Dock the wearable to sync.')+'</p>';
+    if(page>1||result.has_more)mount.insertAdjacentHTML('beforeend',
+      '<div class="pager"><button id="prev-recordings" '+(page<=1?'disabled':'')+'>Previous</button><span>Page '+count(page)+'</span>'+
+      '<button id="next-recordings" '+(!result.has_more?'disabled':'')+'>Next</button></div>');
+    mount.setAttribute('aria-busy','false');
+  } catch(error) {
+    if(generation===recordingRequest&&viewName()==='recordings'){
+      byId('recording-list').innerHTML='<p class="empty">'+escape(error.message)+'</p>';
+      byId('recording-list').setAttribute('aria-busy','false');
+    }
   }
-  return '<section class="panel list">'+header('All recordings','layers')+(rows||'<p class="empty">No recordings on this page.</p>')+
-    '<div class="pager"><button id="prev-recordings" '+(page<=1?'disabled':'')+'>Previous</button><span>Page '+count(page)+'</span>'+
-    '<button id="next-recordings" '+(!data.has_more?'disabled':'')+'>Next</button></div></section>';
+}
+function chunkLinks(rec, id) {
+  return rec.chunks?.length?rec.chunks.map(chunk=>'<li><button data-transcript="'+escape(id)+'" data-offset="'+
+    Number(chunk.offset)+'">Chunk '+(chunk.sequence+1)+' · '+stampTime(chunk.offset)+'</button></li>').join(''):'';
+}
+content.addEventListener('toggle',async event=>{
+  const detail=event.target;
+  if(!detail.open||!detail.matches('.conversation, .source-chunks'))return;
+  for(const node of detail.querySelectorAll('[data-inline], [data-chunks]')){
+    if(node.dataset.loaded)continue;
+    node.dataset.loaded='true';
+    const id=node.dataset.inline||node.dataset.chunks;
+    try {
+      const result=await api(keyPath(selected,id)+'/transcript');
+      if(!node.isConnected)continue;
+      const spans=result.spans;
+      node.innerHTML=node.dataset.inline?
+        (result.provisional?'<p class="hint">Speech preview · Full transcript pending</p>':'')+
+        (spans.length?spans.map(span=>'<div class="inline-span"><button data-seek-source="'+Number(span.start_s)+
+        '" data-source="'+escape(id)+'">'+stampTime(span.start_s)+'</button><span><strong>'+
+        escape(span.speaker==='Speaker 1'?'Unknown':span.speaker)+'</strong> '+escape(span.text)+'</span></div>').join(''):
+        '<p class="hint">No transcribed speech in this source.</p>'):
+        (chunkLinks(result.recording,id)?'<ul>'+chunkLinks(result.recording,id)+'</ul>':'<p class="hint">No source chunks available.</p>');
+    } catch(error) {
+      node.innerHTML='<p class="hint">'+escape(error.message)+'</p>';
+      delete node.dataset.loaded;
+    }
+  }
+},true);
+function interfaceSettings(device) {
+  return '<section class="panel inset"><h2>Interface</h2><div class="setting-row"><label for="theme">Appearance</label>'+
+    '<select id="theme">'+Object.entries({dark:'Dark',light:'Light',system:'System'}).map(([key,title])=>
+    '<option value="'+key+'"'+(key===window.wearableTheme.preference()?' selected':'')+'>'+title+'</option>').join('')+
+    '</select></div>'+(device?'<form id="display-name-form" class="setting-row"><label for="display-name">Device display name</label>'+
+    '<input id="display-name" name="name" maxlength="40" required value="'+escape(deviceName(device))+'"><button>Save</button></form>':'')+'</section>';
+}
+function privacySettings() {
+  return '<section class="panel inset"><h2>Privacy &amp; retention</h2>'+
+    '<form id="retention-form" class="setting-row"><label for="retention-days">Keep audio (days)</label>'+
+    '<input id="retention-days" name="days" type="number" min="0" max="3650" value="'+data.retention_days+'"><button>Save</button></form>'+
+    '<p class="hint">0 disables expiry. Completed transcripts are kept.</p>'+
+    (selected?'<div class="review-row"><button data-window="10">Delete last 10 min</button><button data-window="60">Delete last hour</button></div>':'')+'</section>';
 }
 function settings(device) {
-  if (!device) return '<section class="panel"><p class="empty">A device must report or upload before settings can be queued.</p></section>';
+  if (!device) return interfaceSettings(device)+privacySettings();
   const d=device.desired, a=device.applied;
   const field = (name,label,control,display,hint='') => '<div class="field"><label for="'+name+'">'+label+'</label>'+control+'<small class="hint">Applied '+escape(a?display(a[name]):'unknown')+'</small>'+(hint?'<small class="hint">'+hint+'</small>':'')+'</div>';
   const numeric=(key,lo,hi,value=d[key])=>'<input type="number" id="'+key+'" name="'+key+'" min="'+lo+'" max="'+hi+'" value="'+value+'" required>';
@@ -155,8 +233,8 @@ function settings(device) {
   const sameRevision=a?.revision===d.revision;
   const agrees=sameRevision && Object.keys(d).every(key=>d[key]===a[key]);
   const sync=d.revision===0?badge('Device defaults',a?'good':'warn'):
-    agrees?badge('Applied · r'+d.revision,'good'):badge((sameRevision?'Device differs · r':'Pending report · r')+d.revision,'warn');
-  return '<form id="settings-form" class="panel">'+header('Next-dock settings','settings',sync)+'<div class="fields">'
+    agrees?badge('Applied · r'+d.revision,'good'):badge((sameRevision?'Device differs · r':'Queued for next dock · r')+d.revision,'warn');
+  return '<form id="settings-form" class="panel">'+header('Device configuration','settings',sync)+'<div class="fields">'
     +field('recording_enabled','Recording','<input type="checkbox" name="recording_enabled" id="recording_enabled" '+(d.recording_enabled?'checked':'')+'>',v=>v?'On':'Off')
     +field('tx_quarter_dbm','Wi-Fi TX power','<select id="tx_quarter_dbm" name="tx_quarter_dbm">'+tx.map(n=>'<option value="'+n+'" '+(n===d.tx_quarter_dbm?'selected':'')+'>'+dbm(n)+'</option>').join('')+'</select>',dbm,
       device.status?.tx_power_source==='bench_override'?'USB bench is currently using '+escape(dbm(device.status.effective_tx_quarter_dbm))+'.':'')
@@ -164,7 +242,7 @@ function settings(device) {
       d.revision?'':'Choose a length for the first saved revision. Production 1.3.0 defaults to 60 seconds.')
     +field('led_brightness','LED brightness (%)',numeric('led_brightness',0,100),v=>v?v+'%':'Off','0 turns the LED off, including fault indications.')
     +field('voice_sensitivity','Voice sensitivity',numeric('voice_sensitivity',0,100),String,'Higher values admit quieter speech. Applied per capture settings revision.')
-    +'</div><div class="settings-foot"><button type="submit" class="primary">Queue settings</button><span class="hint">Applies after the device drains its upload queue.</span></div></form>';
+    +'</div><div class="settings-foot"><button type="submit" class="primary">Queue settings</button><span class="hint">Applies after the device drains its upload queue.</span></div></form>'+privacySettings()+interfaceSettings(device);
 }
 function viewName() {
   const choice=location.hash.slice(1).split('?')[0];
@@ -241,13 +319,18 @@ async function renderInbox() {
   }
 }
 async function inboxDecision(card, action, text) {
-  const device=selected, window=inboxWindow;
+  const device=selected, window=card.dataset.windowId||inboxWindow;
+  const controls=[...card.querySelectorAll('button')];
+  controls.forEach(button=>{button.disabled=true;});
   try {
     await api('/api/inbox/'+encodeURIComponent(device)+'/'+encodeURIComponent(window)+'/'+encodeURIComponent(card.dataset.item),
       'PUT',{action,version:Number(card.dataset.version),...(text===undefined?{}:{text})});
+    dayCache.clear();
     if(viewName()==='inbox'&&selected===device&&inboxWindow===window)await renderInbox();
+    if(viewName()==='home'&&selected===device)await renderDay();
     showNotice(action==='dismiss'?'Dismissed.':'Saved locally.');
   } catch(error) { showNotice(error.message,true); }
+  finally { controls.forEach(button=>{button.disabled=false;}); }
 }
 let momentsPage = 1, momentsState = 'pending', momentsRequest = 0;
 async function renderMoments() {
@@ -288,11 +371,9 @@ async function renderMoments() {
 
 function render() {
   if (!data) return;
-  timelineResize.disconnect();
-  const view=viewName(), [title,context,description]=views[view];
+  const view=viewName(), [title]=views[view];
   byId('heading').textContent=title;
-  byId('page-context').textContent=context;
-  byId('page-description').textContent=view==='home'?dates.format(new Date()):description;
+  byId('page-description').textContent=dates.format(view==='home'?new Date(selectedDay+'T12:00:00'):new Date());
   byId('search-area').hidden=view!=='search';
   for (const node of document.querySelectorAll('[data-nav]')) {
     if (node.dataset.nav===view) node.setAttribute('aria-current','page');
@@ -301,15 +382,13 @@ function render() {
   const device=getDevice();
   renderWorker(strip?.worker ?? data.worker);
   content.setAttribute('aria-busy','false');
-  content.innerHTML=view==='home'?home(device):view==='settings'?settings(device):view==='recordings'?recordings():'';
+  content.innerHTML=view==='home'?home(device):view==='settings'?settings(device):'';
   if(view==='home'){renderStatus();renderDay();}
   if(view==='moments')renderMoments();
   if(view==='inbox')renderInbox();
-  if(view==='recordings'){
-    byId('prev-recordings').onclick=()=>{page--;refresh().catch(e=>showNotice(e.message,true));};
-    byId('next-recordings').onclick=()=>{page++;refresh().catch(e=>showNotice(e.message,true));};
-  }
-  drawBattery();
+  if(view==='recordings')renderRecordings();
+  if(view==='settings')byId('theme').onchange=event=>window.wearableTheme.set(event.target.value);
+  renderStatus();
 }
 async function perform(action, message) {
   try { await action(); await refresh(); showNotice(message); }
@@ -328,6 +407,13 @@ window.addEventListener('hashchange',()=>{
   } else render();
 });
 content.addEventListener('submit',event=>{
+  if(event.target.id==='display-name-form'){
+    event.preventDefault();
+    remember('name-'+selected,new FormData(event.target).get('name').trim()||'Wearable');
+    render();
+    showNotice('Display name saved.');
+    return;
+  }
   if(event.target.id==='inbox-range-form'){
     event.preventDefault();
     const fields=new FormData(event.target), device=selected;
@@ -359,7 +445,9 @@ content.addEventListener('submit',event=>{
   for (const key of ['tx_quarter_dbm','segment_seconds','led_brightness','voice_sensitivity']) body[key]=Number(fields.get(key));
   perform(()=>api('/api/devices/'+encodeURIComponent(selected)+'/settings','PUT',body),'Settings saved.');
 });
-content.addEventListener('click', event=>{
+function workspaceClick(event){
+  const inboxLink=event.target.closest('[data-inbox-window]');
+  if(inboxLink)inboxWindow=inboxLink.dataset.inboxWindow;
   const button=event.target.closest('button');
   if (!button) return;
   if(button.dataset.inboxAction){
@@ -374,12 +462,31 @@ content.addEventListener('click', event=>{
       .catch(error=>{button.disabled=false;showNotice(error.message,true);});
     return;
   }
+  if(button.dataset.recordingFilter||button.dataset.recordingView){
+    if(button.dataset.recordingFilter){
+      recordingFilter=button.dataset.recordingFilter;remember('recording-filter',recordingFilter);
+    }else{
+      recordingView=button.dataset.recordingView;remember('recording-view',recordingView);
+    }
+    page=1;renderRecordings();return;
+  }
+  if(button.id==='prev-recordings'||button.id==='next-recordings'){
+    page+=button.id==='prev-recordings'?-1:1;renderRecordings();return;
+  }
+  if(button.hasAttribute('data-diagnostics')){openDiagnostics();return;}
+  if(button.dataset.dayDelta){moveDay(Number(button.dataset.dayDelta));return;}
+  if(button.dataset.seekSource!==undefined){
+    const audio=button.closest('.source-row').querySelector('audio');
+    if(audio){ audio.currentTime=Number(button.dataset.seekSource);audio.play().catch(()=>{}); }
+    else openTranscript(button.dataset.source,Number(button.dataset.seekSource)).catch(error=>showNotice(error.message,true));
+    return;
+  }
   if (button.dataset.mark!==undefined) {
     const audio=button.closest('article').querySelector('audio');
     audio.currentTime=Number(button.dataset.mark);
     audio.play().catch(error=>showNotice(error.message,true));
   } else if (button.id==='worker-control') {
-    const paused=!data.worker.paused;
+    const paused=!(strip?.worker??data.worker).paused;
     perform(()=>api('/api/worker','POST',{paused}),paused?'Worker paused. Any current job can finish.':'Worker resumed.');
   } else if (button.dataset.transcript) {
     let offset=Number(button.dataset.offset||0);
@@ -389,7 +496,7 @@ content.addEventListener('click', event=>{
                  (button.parts.at(-1).end-button.parts[0].start);
       offset=(button.parts.find(part=>time<part.end) || button.parts.at(-1)).offset;
     }
-    openTranscript(button.dataset.transcript,offset,false,button.dataset.citation).catch(error=>showNotice(error.message,true));
+    openTranscript(button.dataset.transcript,offset,button.hasAttribute('data-play'),button.dataset.citation).catch(error=>showNotice(error.message,true));
   } else if (button.dataset.window) {
     const minutes=Number(button.dataset.window), device=selected;
     confirmReview('Delete every recording overlapping the last '+minutes+' minutes for '+device+'? Later uploads with matching trusted timestamps will also be discarded.',()=>api('/api/privacy/'+encodeURIComponent(device),'POST',{minutes,confirm:true}));
@@ -403,40 +510,10 @@ content.addEventListener('click', event=>{
     dialog.addEventListener('close',()=>{if(dialog.returnValue==='delete')perform(()=>api(keyPath(device,recording),'DELETE',{confirm:recording}),'Recording deleted.');},{once:true});
     dialog.showModal();
   }
-});
-const themeControl=byId('theme');
-themeControl.value=window.wearableTheme.preference();
-themeControl.onchange=()=>{window.wearableTheme.set(themeControl.value);drawBattery();};
-window.wearableTheme.media.addEventListener('change',()=>drawBattery());
+}
+content.addEventListener('click', workspaceClick);
+byId('diagnostics').addEventListener('click',workspaceClick);
 
-function summaryPanel() {
-  const pending=data.pending_items===null?'<p class="hint">Open the local Hermes inbox to load pending items.</p>':
-    data.pending_items.length?'<ul>'+data.pending_items.map(a=>'<li>'+escape(a.title)+'</li>').join('')+'</ul>':'<p class="hint">No pending Hermes items.</p>';
-  return '<section class="panel summary-panel">'+header('Daily summary','transcript')+'<div id="day-summary"><p class="hint">Loading selected day…</p></div>'+
-    '<div class="inbox-link"><a href="#inbox">Review inbox &rsaquo;</a></div>'+
-    '<div class="inbox-link"><a href="http://127.0.0.1:9123/workbench?wearable=approvals">Pending action items &rsaquo;</a>'+pending+'</div></section>';
-}
-function reviewOverview(device) {
-  if (!device) return '';
-  const warnings=data.alerts.filter(a=>a.device===device.id).map(a=>badge(a.code,'warn')).join(' ');
-  return '<div class="review-overview spacer"><section class="panel"><h2>Battery · last 24 h</h2><canvas id="battery-chart" width="480" height="110" aria-label="Undocked battery voltage in the last 24 hours. The line is broken across recording gaps."></canvas><p id="battery-range" class="hint"></p>'+warnings+'</section>'+
-    '<section class="panel"><h2>Privacy</h2><form id="retention-form" class="review-row"><label for="retention-days">Keep audio (days)</label><input id="retention-days" name="days" type="number" min="0" max="3650" value="'+data.retention_days+'"><button>Save</button></form>'+
-    '<p class="hint">0 disables expiry. Keep completed transcripts.</p><div class="review-row"><button class="danger" data-window="10">Delete last 10 min</button><button class="danger" data-window="60">Delete last hour</button></div></section></div>';
-}
-function drawBattery() {
-  const canvas=byId('battery-chart');
-  if (!canvas) return;
-  const start=Date.now()/1000-86400, values=(data.battery||[]).filter(p=>p.time>=start);
-  const ctx=canvas.getContext('2d'), w=canvas.width,h=canvas.height;
-  ctx.clearRect(0,0,w,h);
-  byId('battery-range').textContent=values.length?count(values.length)+' samples · latest '+(values.at(-1).mv/1000).toFixed(2)+' V':'No recorded battery samples in the last 24 hours.';
-  if (!values.length) return;
-  const low=Math.min(3300,...values.map(p=>p.mv)), high=Math.max(4200,...values.map(p=>p.mv));
-  ctx.strokeStyle=getComputedStyle(canvas).getPropertyValue('--accent').trim();ctx.fillStyle=ctx.strokeStyle;ctx.lineWidth=3;
-  const coords=p=>[9+(w-18)*Math.min(1,(p.time-start)/86400),h-9-(h-18)*(p.mv-low)/(high-low)];
-  ctx.beginPath();values.forEach((p,i)=>{const [x,y]=coords(p);if(!i||p.time-values[i-1].time>900)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();
-  values.forEach(p=>{ctx.beginPath();ctx.arc(...coords(p),2.5,0,Math.PI*2);ctx.fill();});
-}
 function confirmReview(description,action) {
   const dialog=byId('confirm'); byId('delete-description').textContent=description; dialog.returnValue='cancel';
   dialog.addEventListener('close',()=>{if(dialog.returnValue==='delete')perform(action,'Privacy window saved. Check Sync for files still pending removal.');},{once:true});
@@ -486,8 +563,10 @@ async function openTranscript(recording, offset=0, play=false, citation=null, de
     (gaps.length?'<div class="empty"><strong>Some audio segments are missing.</strong><ul>'+gaps.map(gap=>
       '<li>At '+escape(stampTime(gap.audio_offset_s))+': missing segment '+escape(gap.first_missing_seq)+
       (gap.first_missing_seq===gap.last_missing_seq?'':'–'+escape(gap.last_missing_seq))+'</li>').join('')+'</ul></div>':'')+
-    (rec?.playable?'<audio controls preload="metadata" src="'+escape(keyPath(device,recording)+'/audio'+query)+'" aria-label="Transcript audio"></audio>':'<p class="empty">Audio unavailable. You can still read any saved transcript.</p>')+
+    (rec?.playable?audioPlayer({device_id:device,recording_id:recording},'metadata',query):'<p class="empty">Audio unavailable. You can still read any saved transcript.</p>')+
     (markButtons?'<div class="transcript-marks"><h3>Jump to bookmark</h3><div class="marks">'+markButtons+'</div></div>':'')+
+    (rec?.chunks?.length?'<details class="transcript-edit"><summary>Source chunks</summary><ul>'+rec.chunks.map(chunk=>
+      '<li><button data-time="'+Number(chunk.offset)+'">Chunk '+(chunk.sequence+1)+' · '+stampTime(chunk.offset)+'</button></li>').join('')+'</ul></details>':'')+
     (!provisional&&spans.some(span=>span.is_anthony!==undefined)?'<label class="speaker-filter"><input type="checkbox" id="transcript-mine"> Moments I said</label><p class="empty" id="no-mine" hidden>No moments labeled Anthony in this recording.</p>':'')+
     '<div class="transcript-lines">'+(lines||'<p class="empty">There is no saved transcript for this recording yet.</p>')+'</div>'+
     '<details class="transcript-edit"><summary>Edit speaker labels and tag</summary><form id="annotation-form"><div class="review-row"><label>Tag <select name="tag">'+['','Car','Class','Music'].map(tag=>'<option '+(tag===annotation.tag?'selected ':'')+'value="'+tag+'">'+(tag||'None')+'</option>').join('')+'</select></label></div>'+
@@ -590,17 +669,7 @@ byId('transcript-search').onsubmit=async event=>{
 };
 byId('search-mine').onchange=event=>{byId('query').required=!event.target.checked;};
 const dayCache=new Map();
-let displayedDay, timelineWidth;
-const timelineResize=new ResizeObserver(([entry])=>{
-  if(!entry || entry.target!==byId('day-content'))return;
-  const width=entry.target.clientWidth;
-  if(width!==timelineWidth){
-    timelineWidth=width;
-    renderTimeline(displayedDay);
-  }
-});
-let selectedDay=localDay(new Date()), strip=null, statusRequest=0, dayRequest=0, fullScale=false;
-const timelineLabels={'faster-whisper':'Transcribed',stub:'Stub transcript',queued:'Waiting',failed:'Needs attention'};
+let selectedDay=localDay(new Date()), strip=null, statusRequest=0, dayRequest=0;
 function localDay(value) {
   return value.getFullYear()+'-'+String(value.getMonth()+1).padStart(2,'0')+'-'+String(value.getDate()).padStart(2,'0');
 }
@@ -613,7 +682,7 @@ function stampTime(s) {return duration(s);}
 function relative(seconds) {
   if(seconds==null) return 'Unknown';
   const ago=Math.max(0,Math.floor(Date.now()/1000-seconds));
-  if(ago<60) return 'Just now';
+  if(ago<60) return 'just now';
   if(ago<3600) return Math.floor(ago/60)+' min ago';
   if(ago<86400) return Math.floor(ago/3600)+' h ago';
   return Math.floor(ago/86400)+' d ago';
@@ -630,19 +699,35 @@ function bytesLabel(bytes) {
   if(bytes>=1024) return (bytes/1024).toFixed(1)+' KiB';
   return bytes+' B';
 }
-function home(device) {
-  const recent=data.recordings.filter(r=>r.device_id===selected).slice(0,3);
-  const rows=recent.map(rec=>'<button class="recent-row" data-transcript="'+escape(rec.recording_id)+'"><span class="recent-wave">'+icon('wave')+'</span><span class="recent-copy"><strong>'+escape(rec.recording_id)+'</strong><small>'+escape(stamp(rec.timestamp))+' · '+lengthLabel(rec.seconds)+'</small></span>'+icon('next')+'</button>').join('');
-  return '<section class="today" id="today-metrics" aria-label="Today’s activity"><p class="hint">Loading today’s totals…</p></section>'+
-    '<div class="home-feature"><section class="device-card panel"><div class="device-stage"><div class="device-caption"><span class="device-kicker">'+icon('device')+' Wearable device</span><h2>'+escape(device?.id??'Awaiting first dock')+'</h2><span class="badge bench-badge" id="bench-badge" hidden>Bench mode</span></div>'+
-    '<div class="product-art" aria-hidden="true"><div class="unit-shadow"></div><div class="unit-body"><div class="unit-face"><i class="mic-port"></i><i class="status-led"></i></div><i class="unit-button"></i></div></div></div>'+
-    '<div class="status-strip" id="status-strip" role="group" aria-label="Wearable status"></div></section>'+
-    '<section class="recent-panel panel">'+header('Recent recordings','wave','<a class="text-link" href="#recordings">View all &rsaquo;</a>')+
-    (rows||'<div class="recent-empty">'+icon('layers')+'<strong>No recordings yet</strong><p>Recordings appear here after the wearable syncs.</p></div>')+'</section></div>'+
-    '<div class="notice-stack" id="status-notices" aria-live="polite"></div>'+
-    '<div class="day-workspace"><section class="panel day-panel"><div class="panel-head"><div><div class="title">'+icon('layers')+'<h2>Day timeline</h2></div><p class="hint">Select a segment to open its transcript.</p></div><div class="toolbar"><label class="sr-only" for="day-picker">Recording day</label><button id="day-before" aria-label="Previous day">‹</button><input id="day-picker" type="date" value="'+escape(selectedDay)+'"><button id="day-after" aria-label="Next day">›</button><button id="axis-mode">'+(fullScale?'Active hours':'Full day')+'</button></div></div>'+
-    '<div id="day-content"><p class="hint">Loading timeline…</p></div></section>'+summaryPanel()+'</div>'+overview(device);
+function greeting(){
+  const hour=new Date().getHours();
+  return 'Good '+(hour<12?'morning':hour<18?'afternoon':'evening')+', Anthony';
 }
+function home(){
+  return '<div class="day-heading"><div><h2>'+greeting()+'</h2></div><div class="date-controls">'+
+    '<label class="sr-only" for="day-picker">Recording day</label><button data-day-delta="-1" aria-label="Previous day">‹</button>'+
+    '<input id="day-picker" type="date" value="'+escape(selectedDay)+'"><button data-day-delta="1" aria-label="Next day">›</button>'+
+    '</div></div><div class="day-hero"><section class="panel brief-card" aria-labelledby="brief-title"><h2 id="brief-title">Today’s brief</h2>'+
+    '<div id="day-brief"><p class="hint">Loading the brief…</p></div></section>'+
+    '<section class="panel approval-card"><h2>Needs approval</h2><div id="day-approvals"><p class="hint">Loading review items…</p></div></section></div>'+
+    '<section class="panel day-timeline"><h2>Speech timeline</h2><div id="day-content"><p class="hint">Loading timeline…</p></div></section>'+
+    '<div class="day-lower"><section class="panel"><div class="section-line"><h2>Recent conversations</h2><a href="#recordings">Recordings ›</a></div>'+
+    '<div id="day-conversations"></div></section>'+
+    '<section class="panel"><div class="section-line"><h2>Recent moments</h2><a href="#moments">Moments ›</a></div>'+
+    '<div id="day-moments"></div></section></div>'+
+    '<section class="panel compact-device" id="home-device" aria-label="Device"></section>';
+}
+function openDiagnostics(){
+  if(!data)return;
+  const drawer=byId('diagnostics');
+  renderStatus();
+  if(!drawer.open)drawer.showModal();
+}
+byId('device-pill').onclick=openDiagnostics;
+byId('rail-worker').onclick=()=>{
+  openDiagnostics();
+  byId('worker-control')?.focus();
+};
 async function pollStatus() {
   const current=++statusRequest, device=selected;
   try {
@@ -662,51 +747,80 @@ async function pollStatus() {
     }
   } catch {
     if(current===statusRequest){
-      const notices=byId('status-notices');
-      if(notices) notices.innerHTML='<p class="alert">Status could not refresh. Use Refresh to try again.</p>';
+      byId('device-pill').title='Status could not refresh. Open Diagnostics to try again.';
     }
   }
 }
 function renderWorker(worker) {
   if(!worker)return;
-  const label=({running:'Running',paused:'Paused',offline:'Offline'})[worker.state]??'Unknown';
+  const label=({running:'Pipeline ready',paused:'Pipeline paused',offline:'Pipeline offline'})[worker.state]??'Pipeline status';
   byId('worker-state').textContent=label;
   byId('rail-worker').dataset.state=worker.state;
-  byId('rail-worker').title='Transcription worker · '+label;
+  byId('rail-worker').title=label;
+  byId('rail-worker').setAttribute('aria-label',label);
+}
+function chargeLabel(status) {
+  return ({charging:'Charging',done:'Fully charged',fault:'Charge fault',not_docked:'Not charging',bench:'USB bench power'})[status?.charge_state]||
+    (status?.charging===true?'Charging':status?.charging===false?'Not charging':'Charging state unavailable');
 }
 function renderStatus() {
-  const row=byId('status-strip'), alerts=byId('status-notices');
-  if(!row) return;
-  const d=getDevice(), s=strip?strip.device:d?.status, queue=s?.queue_count;
-  byId('bench-badge').hidden=!s?.bench;
-  const power=byId('effective-tx'), rejected=byId('rejected-count'), reset=byId('last-reset');
-  reset.hidden=!s?.reset_reason;
-  if(!reset.hidden) reset.textContent='Last reset '+s.reset_reason.replaceAll('_',' ').toLowerCase()+
-    (s.reset_count==null?'':' · boot '+count(s.reset_count));
-  power.hidden=s?.effective_tx_quarter_dbm==null;
-  if(!power.hidden) power.textContent='Effective TX '+s.effective_tx_quarter_dbm/4+' dBm'+
-    (s.tx_power_source==='bench_override'?' · USB bench override':' · device settings');
-  rejected.hidden=s?.rejected_count==null && !s?.bad_seal_groups && s?.last_error!=='PC_PROTOCOL_OLD';
-  if(!rejected.hidden) rejected.textContent=s?.last_error==='PC_PROTOCOL_OLD'?'Audio held on SD · Update PC intake to protocol 2':
-    'Segments quarantined on SD: '+count(s.rejected_count)+(s.bad_seal_groups?' · Recording groups held for unreadable seals: '+count(s.bad_seal_groups):'')+
-    (s.last_rejected_code?' · '+s.last_rejected_code:'');
-  const charge=({charging:'Charging',done:'Full',fault:'Charge fault',not_docked:'Undocked'})[s?.charge_state] ||
-    (s?.charging?'Charging':s?.docked===true?'Docked':s?.docked===false?'Undocked':'Awaiting report');
-  const cell=(label,big,small,tone='')=>'<div class="status-cell '+tone+'"><span class="label">'+label+'</span><strong>'+big+'</strong><small>'+small+'</small></div>';
-  row.innerHTML=cell('Battery',escape(s?.bench?'Bench (USB)':s?.battery_pct==null?'—':s.battery_pct+'%'),escape(s?.bench?'USB power':charge),
-    charge==='Charge fault'?'fault':charge==='Charging'?'charging':s?.battery_pct!=null && s.battery_pct<=15?'low':'')+
-    cell('Sync',escape(queue==null?'Unknown':queue===0?'Synced':count(queue)+' pending'),
-         'Last upload '+relativeMarkup(strip?.last_upload??d?.last_upload))+
-    cell('Last seen',relativeMarkup(strip?.seen_at??d?.seen_at),escape(s?'Last device report':d?.seen_at?'Last successful upload':'No device report yet'))+
-    cell('PC storage used',escape(bytesLabel(strip?.storage_bytes)),'Wearable data');
-  const worker=strip?.worker??data?.worker;
-  const html=(!d?.status&&!strip?.device?
-    '<p><strong>'+((strip?.seen_at??d?.seen_at)?'Awaiting first status report.':'Device never seen.')+
-    '</strong> Dock the wearable to receive its first status report.</p>':'')+
-    (strip?.intake_up===false?'<p class="alert"><strong>Intake service unavailable.</strong> New uploads are paused. Existing recordings are still available.</p>':'')+
-    (worker&&!worker.online?'<p><strong>Worker stopped.</strong> Recordings can still sync. Start the worker to continue transcription.</p>':
-      worker?.paused?'<p><strong>Worker paused.</strong> Resume it from Sync &amp; worker when ready.</p>':'');
-  if(alerts.innerHTML!==html) alerts.innerHTML=html;
+  if(!data)return;
+  const device=getDevice(), report=strip?.device??device?.status, name=deviceName(device);
+  const last=strip?.last_upload??device?.last_upload;
+  const state=report?.docked===true?'Docked':device?.seen_at||strip?.seen_at?'Online':'Awaiting sync';
+  const pill=byId('device-pill');
+  pill.dataset.state=state==='Awaiting sync'?'offline':'running';
+  pill.innerHTML='<span class="signal"></span><span class="pill-name">'+escape(name)+'</span><span class="pill-state">'+
+    escape(state)+'</span>'+(last?'<small>Synced '+relativeMarkup(last)+'</small>':'');
+  pill.title='Open device diagnostics';
+  for(const option of selector.options)option.textContent=deviceName(data.devices.find(d=>d.id===option.value));
+  const target=byId('home-device'), battery=report?.battery_pct;
+  if(target)target.innerHTML='<div class="section-line"><h2>'+escape(name)+'</h2><button data-diagnostics>Diagnostics ›</button></div>'+
+    '<div class="device-facts"><span>'+escape(state)+(last?' · Synced '+relativeMarkup(last):'')+'</span><span>'+
+    escape(chargeLabel(report))+'</span><span>'+(report?.sd_free_bytes==null?'SD storage not reported':
+    escape(bytesLabel(report.sd_free_bytes))+(report.sd_total_bytes!=null?' of '+escape(bytesLabel(report.sd_total_bytes)):' free · capacity unavailable'))+
+    '</span><span class="hint">'+(Number.isFinite(battery)&&battery>=0&&battery<=100?
+    'Battery '+battery+'%':'Battery telemetry pending')+'</span></div>';
+  const mount=byId('diagnostic-content'), worker=strip?.worker??data.worker;
+  const cell=(label,value)=>'<div><dt>'+label+'</dt><dd>'+escape(value??'Not reported')+'</dd></div>';
+  const fact=(v,unit)=>v==null?null:v+unit;
+  const events=(strip?.events??data.events??[]).filter(event=>!event.device_id||event.device_id===selected);
+  const warningLabels={NO_SYNC_24H:'No device contact for 24 hours.',SD_NEARLY_FULL:'The SD card is nearly full.',LOW_BATTERY:'Battery is low.'};
+  const warnings=data.alerts.filter(alert=>alert.device===selected).map(alert=>
+    '<p class="diagnostic-event">'+badge(warningLabels[alert.code]||alert.code,'warn')+'</p>').join('');
+  const purges=data.purge_pending.map(entry=>'<div class="diagnostic-event"><p>Delete pending · '+escape(entry.recording_id)+'</p>'+
+    '<button data-purge="'+escape(entry.recording_id)+'" data-device="'+escape(entry.device_id)+'">Retry deletion</button></div>').join('');
+  mount.innerHTML='<section class="drawer-group"><h3>Device</h3><dl>'+
+    cell('Device ID',device?.id)+cell('Wi‑Fi signal',fact(report?.rssi_dbm,' dBm'))+
+    cell('Transmit power',report?.effective_tx_quarter_dbm==null?null:report.effective_tx_quarter_dbm/4+' dBm'+
+      (report.tx_power_source==='bench_override'?' · USB override':''))+
+    cell('Firmware',report?.firmware_version)+cell('Boot count',report?.reset_count)+
+    cell('Last reset',report?.reset_reason?.replaceAll('_',' ').toLowerCase())+
+    cell('Quarantined SD chunks',report?.rejected_count)+cell('Unreadable recording seals',report?.bad_seal_groups)+
+    cell('Unrecovered SD chunks',report?.unrecovered_count)+
+    cell('Last rejection',report?.last_rejected_code)+
+    cell('Battery',Number.isFinite(battery)?battery+'%':'Battery telemetry pending')+
+    cell('Battery voltage',fact(report?.battery_mv,' mV'))+cell('Undocked battery voltage',fact(report?.undocked_battery_mv,' mV'))+
+    cell('Battery ADC',fact(report?.battery_adc_mv,' mV'))+
+    cell('SD storage free',report?.sd_free_bytes==null?null:bytesLabel(report.sd_free_bytes))+
+    cell('Charging',chargeLabel(report))+cell('Last seen',(strip?.seen_at??device?.seen_at)?stamp(strip?.seen_at??device?.seen_at):null)+
+    cell('Recording',report?report.recording_active?'Capturing':report.recording_enabled?'Ready':'Off':null)+
+    '</dl></section><section class="drawer-group"><h3>Sync and transcription</h3><dl>'+
+    cell('Intake',strip?strip.intake_up?'Reachable':'Unavailable':null)+
+    cell('Worker',({running:'Running',paused:'Paused',offline:'Offline'})[worker?.state])+
+    cell('Uploads today',device?.today)+cell('On device',report?.queue_count)+
+    cell('Chunks processed',report?.drain_total==null?null:count(report.drain_processed)+' of '+count(report.drain_total))+
+    cell('Speech chunks processed',report?.speech_processed)+cell('Speech chunks pending',report?.speech_pending)+
+    cell('Last upload',last?stamp(last):null)+cell('PC storage used',strip?.storage_bytes==null?null:bytesLabel(strip.storage_bytes))+
+    '</dl><button id="worker-control">'+(worker?.paused?'Resume worker':'Pause worker')+'</button></section>'+
+    '<section class="drawer-group"><h3>Event log</h3>'+warnings+
+    (events.map(event=>'<div class="diagnostic-event"><p>'+escape(event.description)+
+    (event.recovered?' '+badge('Recovered','good'):event.active?' '+badge('Active','error'):'')+
+    '</p><small>'+escape(stamp(event.happened))+' · '+escape(event.source)+'</small></div>').join('')||
+    '<p class="hint">No recent events.</p>')+purges+'</section>';
+  const samples=(data.battery??[]).filter(sample=>sample.time>=Date.now()/1000-86400);
+  if(samples.length)mount.insertAdjacentHTML('beforeend','<section class="drawer-group"><h3>Battery history · 24 h</h3><ul class="battery-history">'+
+    samples.slice().reverse().map(sample=>'<li>'+escape(stamp(sample.time))+' · '+(sample.mv/1000).toFixed(2)+' V</li>').join('')+'</ul></section>');
 }
 function moveDay(amount) {
   const day=new Date(selectedDay+'T12:00:00');
@@ -727,116 +841,73 @@ function getDay(day) {
 }
 async function renderDay() {
   const generation=++dayRequest;
-  const today=localDay(new Date());
-  byId('day-before').onclick=()=>moveDay(-1);
-  byId('day-after').onclick=()=>moveDay(1);
+  const today=localDay(new Date()), dayName=selectedDay===today?'today':'on this day';
+  byId('page-description').textContent=dates.format(new Date(selectedDay+'T12:00:00'));
+  byId('brief-title').textContent=selectedDay===today?'Today’s brief':'Day brief';
   byId('day-picker').onchange=event=>{if(event.target.value){selectedDay=event.target.value;renderDay();}};
-  byId('axis-mode').onclick=()=>{fullScale=!fullScale;render();};
   try{
-    const [day,aggregate]=await Promise.all([getDay(selectedDay),getDay(today)]);
-    if(generation!==dayRequest||viewName()!=='home') return;
-    const totals=aggregate?.totals??{seconds:0,bookmarks:0,transcribed:0,waiting:0,stub:0};
-    const article=(glyph,name,value,foot)=>'<article><span class="metric-icon">'+icon(glyph)+'</span><span class="label">'+name+'</span><strong class="metric-value">'+value+'</strong><span class="metric-foot">'+foot+'</span></article>';
-    const blocks=aggregate?.blocks??[];
-    const recordings=new Set(blocks.map(block=>block.recording)).size;
-    const marked=new Set(blocks.filter(block=>block.bookmarks.length).map(block=>block.recording)).size;
-    const quantity=(value,noun)=>count(value)+' '+noun+(value===1?'':'s');
-    byId('today-metrics').innerHTML=article('mic','Recorded today',lengthLabel(totals.seconds),quantity(blocks.length,'segment'))+
-      article('bookmark','Bookmarks',count(totals.bookmarks),'Across '+quantity(marked,'recording'))+
-      article('transcript','Transcripts done',count(totals.transcribed),'Of '+quantity(recordings,'recording'))+
-      article('queue','Waiting in queue',count(totals.waiting),totals.stub?quantity(totals.stub,'stub transcript'):'Transcription worker');
-    const summary=day?.summary??{people:[],topics:[]};
-    const summaryMount=byId('day-summary');
-    if(summaryMount)summaryMount.innerHTML='<dl><dt>Speakers</dt><dd>'+escape(summary.people.join(', ')||'No speaker labels')+
-      '</dd><dt>Topics</dt><dd>'+escape(summary.topics.join(', ')||'No transcribed topics')+'</dd></dl>'+
-      (summary.reviews?.length?'<h3>After-dock review</h3>'+summary.reviews.map(review=>
-        '<section><p>'+escape(review.summary)+'</p>'+review.proposals.map(item=>
-          '<details><summary>'+escape(({note:'Note',text:'Text draft',email:'Email draft',assignment:'Assignment plan'})[item.kind])+
-          ' · '+escape(item.title)+'</summary><p class="review-draft">'+escape(item.detail)+'</p>'+
-          item.sources.map(source=>'<button data-transcript="'+escape(review.recording)+'" data-offset="'+
-            Number(source.start_s)+'">'+stampTime(source.start_s)+' · '+escape(source.speaker)+'</button> '+
-            '<small>'+escape(source.text)+'</small><br>').join('')+'</details>').join('')+'</section>').join(''):'');
-    displayedDay=day;
-    timelineWidth=byId('day-content').clientWidth;
+    const day=await getDay(selectedDay);
+    if(generation!==dayRequest||viewName()!=='home')return;
+    const summary=day?.summary;
+    const total=day?.conversation_count??0;
+    byId('day-brief').innerHTML=total?
+      '<p class="brief-lead">'+total+' conversation'+(total===1?'':'s')+' captured '+dayName+'.</p>'+
+      '<div class="brief-facts"><div><span>Captured time</span><strong>'+lengthLabel(day.captured_seconds)+'</strong></div>'+
+      '<div><span>Moments</span><strong>'+count(day.moment_count)+'</strong></div>'+
+      '<div><span>Open review</span><strong>'+count(day.approval_count)+'</strong></div></div>'+
+      (summary.topics.length?'<div class="brief-line"><span>Topics</span><div class="topic-list">'+summary.topics.map(topic=>badge(topic)).join('')+'</div></div>':'')+
+      (summary.people.length?'<div class="brief-line"><span>Speakers</span><strong>'+escape(summary.people.map(s=>s==='Speaker 1'?'Unknown':s).join(', '))+'</strong></div>':''):
+      '<div class="brief-empty"><p>No conversations captured yet '+dayName+'. Dock your wearable to sync.</p>'+
+      '<button class="link-button" data-day-delta="-1">View previous day →</button></div>';
+    const approvals=day?.approvals??[];
+    byId('day-approvals').innerHTML=(day?.adapter_offline?'<p class="adapter-note">'+badge('Adapter offline · Queued safely')+'</p>':'')+
+      (approvals.length?approvals.map(item=>'<article class="approval-row" data-item="'+escape(item.id)+
+      '" data-version="'+item.version+'" data-window-id="'+escape(item.window)+'">'+
+      '<div class="approval-meta">'+badge(proposalKinds[item.kind]||item.kind)+'<time>'+escape(clock(item.source_time))+'</time></div>'+
+      '<strong title="'+escape(item.title)+'">'+escape(item.title)+'</strong>'+
+      '<div class="approval-actions"><button class="primary" data-inbox-action="keep">Approve</button>'+
+      '<button data-inbox-action="dismiss">Dismiss</button></div></article>').join(''):'<p class="hint">No items need approval for this day.</p>')+
+      '<a class="card-footer" href="#inbox" '+(approvals.length?'data-inbox-window="'+escape(approvals[0].window)+'"':'')+
+    '>Open Review Inbox ('+count(day?.approval_count??0)+') →</a>';
+    byId('day-conversations').innerHTML=(day?.conversations??[]).map(group=>{
+      const playable=group.recordings.find(rec=>rec.playable&&rec.speech==='words')??group.recordings.find(rec=>rec.playable);
+      const source=playable??group.recordings[0];
+      return '<button class="day-result" data-transcript="'+escape(source.recording_id)+'" '+(playable?'data-play':'')+
+        '><span class="result-glyph" aria-hidden="true">'+(playable?'▶':icon('transcript'))+'</span><span><strong>'+
+        escape(group.title)+'</strong><small>'+escape(clock(group.start))+' · '+lengthLabel(group.seconds)+' · '+
+        escape(group.speakers.join(', '))+'</small></span>'+icon('next')+'</button>';
+    }).join('')||'<p class="hint">No conversations for this day.</p>';
+    byId('day-moments').innerHTML=(day?.moments??[]).map(moment=>
+      '<button class="day-result" data-transcript="'+escape(moment.recording_id)+'" data-offset="'+Number(moment.start_s)+
+      '"><span class="result-glyph">'+icon('bookmark')+'</span><span><strong>'+escape(moment.text)+
+      '</strong><small>'+escape(moment.speaker||'Unknown')+' · '+escape(clock(moment.source_time))+'</small></span>'+icon('next')+'</button>'
+    ).join('')||'<p class="hint">No moments for this day.</p>';
     renderTimeline(day);
-    timelineResize.observe(byId('day-content'));
-  }catch{
+  }catch(error){
     if(generation===dayRequest&&byId('day-content')) {
-      byId('day-content').innerHTML='<p class="empty">The timeline could not load. Try Refresh.</p>';
-      byId('day-summary').textContent='Summary unavailable. Try Refresh.';
-      byId('today-metrics').innerHTML='<p class="empty">Today’s totals are unavailable. Try Refresh.</p>';
+      for(const id of ['day-brief','day-approvals','day-content','day-conversations','day-moments'])
+        byId(id).innerHTML='<p class="hint">Could not load this day. Refresh in Diagnostics to try again.</p>';
     }
   }
 }
 function renderTimeline(day) {
   const mount=byId('day-content');
-  if(!day?.blocks.length){mount.innerHTML='<p class="empty">No segments for this day. Choose another date or dock the wearable to sync recordings.</p>';return;}
-  const earliest=day.blocks[0].start, latest=day.blocks.reduce((value,block)=>Math.max(value,block.end),0);
-  const hour=3600, from=fullScale?day.start:Math.max(day.start,day.start+Math.floor((earliest-day.start)/hour)*hour);
-  const to=fullScale?day.end:Math.min(day.end,day.start+Math.ceil((latest-day.start)/hour)*hour);
-  const range=Math.max(hour,to-from);
-  const positions=value=>100*(value-from)/range;
-  mount.innerHTML='<div class="timeline-scroller"><div class="time-chart"><div class="time-axis"></div><div class="time-lanes" aria-label="Recording segments. Use left and right arrow keys to move between blocks." role="group"></div></div></div>'+
-    '<div class="timeline-legend"><span><i class="segment-key"></i>Transcribed block</span><span><i class="waiting-key"></i>Transcript unfinished</span><span><i class="bookmark-key"></i>Bookmark</span><span>'+count(day.blocks.length)+' segments · '+escape(lengthLabel(day.totals.seconds))+'</span></div>';
-  const graph=mount.querySelector('.time-chart'), axis=mount.querySelector('.time-axis'), lanes=mount.querySelector('.time-lanes');
-  const grouped=[], tails=new Map();
-  for(const part of day.blocks){
-    const tail=tails.get(part.recording), prior=tail?.parts.at(-1);
-    if(prior && part.seq===prior.seq+1 && Math.abs(part.start-prior.end)<=1){
-      tail.end=Math.max(tail.end,part.end);tail.parts.push(part);tail.bookmarks.push(...part.bookmarks);
-    }else{
-      const block={...part,bookmarks:[...part.bookmarks],parts:[part]};
-      grouped.push(block);tails.set(part.recording,block);
-    }
-  }
-  graph.style.minWidth=Math.max(540,fullScale?960:0,grouped.length>180?Math.min(4200,grouped.length*10):0)+'px';
-  const labelsStep=Math.max(range>18*hour?3:range>10*hour?2:1,Math.ceil((range/hour)*76/Math.max(axis.clientWidth,1)));
-  const minPct=1000/Math.max(lanes.clientWidth,1);
-  const ticks=document.createDocumentFragment(), children=document.createDocumentFragment(), laneEnd=[];
-  for(let time=from;time<=to;time+=labelsStep*hour){
-    const label=document.createElement('span');
-    label.style.left=positions(time)+'%';
-    label.className=time===from?'tick first':time===to?'tick last':'tick';
-    label.textContent=clock(time);ticks.append(label);
-  }
-  for(const [index,block] of grouped.entries()){
-    const left=Math.min(100-minPct,positions(block.start));
-    const width=Math.max(minPct,positions(block.end)-left);
-    let lane=laneEnd.findIndex(end=>end<=left+.001);
-    if(lane<0) lane=laneEnd.length;
-    laneEnd[lane]=left+width;
+  const blocks=day?.speech_blocks??[];
+  if(!blocks.length){mount.innerHTML='<p class="hint">No transcribed speech on this day.</p>';return;}
+  mount.innerHTML='<div class="speech-axis" aria-hidden="true"><span>Midnight</span><span>6 AM</span><span>Noon</span><span>6 PM</span><span>Midnight</span></div>'+
+    '<div class="speech-lane" role="group" aria-label="Captured speech across the local day"></div>';
+  const lane=mount.querySelector('.speech-lane'), dayLength=day.end-day.start;
+  for(const block of blocks){
     const button=document.createElement('button');
-    const state=timelineLabels[block.state]||'Waiting';
-    button.className='time-block '+(block.state==='faster-whisper'?'completed':'awaiting');
-    button.style.left=left+'%';
-    button.style.width=width+'%';
-    button.style.top=(14+lane*32)+'px';
+    button.className='speech-block';
     button.dataset.transcript=block.recording;
     button.dataset.offset=block.offset;
-    button.parts=block.parts;
-    button.tabIndex=index===0?0:-1;
-    button.title=block.recording+' · '+(block.parts.length===1?'segment '+count(block.seq+1):count(block.parts.length)+' segments')+' · '+clock(block.start)+' · '+lengthLabel(block.end-block.start)+' · '+state+(block.uncertain?' · estimated time':'');
-    button.setAttribute('aria-label',button.title+', '+count(block.bookmarks.length)+' bookmarks');
-    for(const mark of block.bookmarks){
-      const pin=document.createElement('span');
-      pin.className='time-pin';pin.setAttribute('aria-hidden','true');
-      pin.style.left=100*(mark-block.start)/(block.end-block.start)+'%';button.append(pin);
-    }
-    children.append(button);
+    button.style.left=Math.min(99.5,100*(block.start-day.start)/dayLength)+'%';
+    button.style.width=100*(block.end-block.start)/dayLength+'%';
+    const title='Open speech at '+clock(block.start);
+    button.title=title;button.setAttribute('aria-label',title);
+    lane.append(button);
   }
-  axis.append(ticks);lanes.append(children);
-  lanes.style.height=(34+laneEnd.length*32)+'px';
-  lanes.onkeydown=event=>{
-    const direction=event.key==='ArrowRight'?1:event.key==='ArrowLeft'?-1:0;
-    if(!direction||!event.target.matches('.time-block'))return;
-    const next=direction>0?event.target.nextElementSibling:event.target.previousElementSibling;
-    if(next){event.preventDefault();event.target.tabIndex=-1;next.tabIndex=0;next.focus();}
-  };
-  lanes.addEventListener('focusin',event=>{
-    if(event.target.matches('.time-block')&&event.target.tabIndex!==0){
-      lanes.querySelector('.time-block[tabindex="0"]').tabIndex=-1;event.target.tabIndex=0;
-    }
-  });
 }
 window.addEventListener('hashchange',()=>{if(data)openEvidenceLink();});
 refresh().then(openEvidenceLink).catch(()=>{

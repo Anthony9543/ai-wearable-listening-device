@@ -1,7 +1,7 @@
 (() => {
   const media = matchMedia('(prefers-color-scheme: dark)');
   function preference() {
-    try { return localStorage.getItem('wearable-theme') || 'system'; } catch { return 'system'; }
+    try { return localStorage.getItem('wearable-theme') || 'dark'; } catch { return 'dark'; }
   }
   function apply(value = preference()) {
     const mode = value === 'dark' || value === 'light' ? value : media.matches ? 'dark' : 'light';

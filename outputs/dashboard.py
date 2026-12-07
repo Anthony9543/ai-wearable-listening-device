@@ -27,6 +27,7 @@ from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
 from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, speaker_passages, stable_id
 from dashboard_review import alerts, retention
+from dashboard_day import approvals_for_day, describe_event, first_phrase, group_conversations, pending_proposals
 from review_inbox import Decision, ManualRange, decide, digest, list_inbox, purge_sources, queue_range
 from hermes_handoff import LocalAdapter, set_paused as pause_handoff, sync as sync_handoff
 
@@ -242,19 +243,20 @@ class DayIndex:
                 SELECT 1 FROM intake.deleted_recordings d WHERE d.device_id=span.device AND d.recording_id=span.recording)
                 ORDER BY start""",(device,now-86400,now))]
 
-    def recording(self, db, row, limit=None, *, boot=None, number=None, timestamp=None):
+    def recording(self, db, row, limit=None, *, boot=None, number=None, timestamp=None, include_bookmarks=True):
         sql = "SELECT marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq"
         bookmarks = [round(part["offset"]+mark/RATE,3)
                      for part in db.execute(sql,(row["device"],row["recording"]))
-                     for mark in json.loads(part["marks"])]
+                     for mark in json.loads(part["marks"])] if include_bookmarks else []
         state = recording_state(row)
-        speech, partial, speakers = None, False, []
+        speech, partial, speakers, title = None, False, [], None
         if state in ("faster-whisper","speech-preview") and row["result_path"]:
             result = sidecar(self.store.root / row["result_path"])
             partial = bool(result.get("partial"))
             utterances = result.get("utterances")
             note = json.loads(row["annotation"] or "{}")
             if isinstance(utterances, list):
+                title = first_phrase(utterances)
                 speakers = list(dict.fromkeys(span["speaker"] for span in transcript(
                     self.store,row,note.get("speakers",{}),note.get("anthony_passages",()),
                     note.get("not_anthony_passages",())) if span["text"].strip()))[:3]
@@ -266,7 +268,7 @@ class DayIndex:
                 else:
                     speech = "no_words"
         return {"device_id":row["device"],"recording_id":row["recording"],"timestamp":timestamp,
-                "boot":boot,"recording_number":number,"speech":speech,"partial":partial,"speakers":speakers,
+                "boot":boot,"recording_number":number,"speech":speech,"partial":partial,"speakers":speakers,"title":title,
                 "upload_received":row["received"],"upload_expected":row["expected"],
                 "time_uncertain":row["recorded"] is None,"seconds":row["seconds"],
                 "bookmarks":bookmarks[:limit],"state":state,
@@ -274,11 +276,11 @@ class DayIndex:
                 "tag":json.loads(row["annotation"] or "{}").get("tag",""),
                 "error":row["last_error"],"pruned":row["audio_pruned"] is not None}
 
-    def page(self, device, page, size):
-        self.ensure()
-        query = """SELECT s.*, r.revision,r.done_revision,r.result_path,r.result_engine,r.last_error,
+    recording_query = """SELECT s.*, r.revision,r.done_revision,r.result_path,r.result_engine,r.last_error,
                    p.purged AS audio_pruned,a.payload AS annotation,
                    CASE WHEN s.trusted THEN s.started END AS recorded,
+                   (SELECT MAX(p.end) FROM span p WHERE p.device=s.device AND p.recording=s.recording
+                    AND p.captured IS NOT NULL) AS recorded_end,
                    (SELECT COUNT(*) FROM intake.segments c WHERE c.device_id=s.device AND c.recording_id=s.recording) AS received,
                    (SELECT MAX(c.recording_end_seq)+1 FROM intake.segments c WHERE c.device_id=s.device AND c.recording_id=s.recording) AS expected
                    FROM session s
@@ -287,6 +289,22 @@ class DayIndex:
                    LEFT JOIN intake.recording_annotations a ON a.device_id=s.device AND a.recording_id=s.recording
                    WHERE NOT EXISTS(SELECT 1 FROM intake.deleted_recordings d
                        WHERE d.device_id=s.device AND d.recording_id=s.recording)"""
+    def conversations(self, device, needs_review):
+        self.ensure()
+        with self.connect() as db:
+            rows = db.execute(self.recording_query + " AND s.device=?", (device,)).fetchall()
+            recordings = []
+            for rank, (row, _, _, _) in enumerate(recorded_order(rows)):
+                rec = self.recording(db, row, timestamp=row["recorded"], include_bookmarks=False)
+                rec["end"] = row["recorded_end"]
+                rec["order"] = rank
+                rec["needs_review"] = rec["recording_id"] in needs_review or rec["partial"] or rec["state"] == "failed"
+                recordings.append(rec)
+        return group_conversations(recordings)
+
+    def page(self, device, page, size):
+        self.ensure()
+        query = self.recording_query
         args = ()
         if device is not None:
             query += " AND s.device=?"
@@ -355,6 +373,45 @@ class DayIndex:
                 if any(speech["end_s"]>a and speech["start_s"]<b for a,b in windows[key]):
                     people.add(speech["speaker"])
                     topics.update(w for w in re.findall(r"\b[a-zA-Z]{5,}\b",speech["text"].lower()) if w not in ignored)
+        speech_blocks = []
+        for block in blocks:
+            if block["uncertain"]:
+                continue
+            ranges = []
+            for speech in spans_by_record[block["recording"]]:
+                if not any(char.isalnum() for char in speech["text"]):
+                    continue
+                start = max(block["offset"], speech["start_s"])
+                end = min(block["offset"] + block["end"] - block["start"], speech["end_s"])
+                if end > start:
+                    ranges.append((start, end))
+            for start, end in sorted(ranges):
+                shift = block["start"] - block["offset"]
+                last = speech_blocks[-1] if speech_blocks else None
+                if last and last["recording"] == block["recording"] and last["start"] <= start + shift <= last["end"]:
+                    last["end"] = max(last["end"], end + shift)
+                else:
+                    speech_blocks.append({"recording": block["recording"], "start": start + shift,
+                                          "end": end + shift, "offset": start})
+        moment_sources = defaultdict(list)
+        for block in blocks:
+            if not block["uncertain"]:
+                moment_sources[block["recording"]].append(block)
+        recent_moments = []
+        seen_moments = set()
+        for row in reversed(rows):
+            recording = row["recording"]
+            if recording in seen_moments:
+                continue
+            seen_moments.add(recording)
+            for moment in recording_moments(self.store, row):
+                for block in moment_sources[recording]:
+                    offset = moment["start_s"] - block["offset"]
+                    if 0 <= offset < block["end"] - block["start"]:
+                        recent_moments.append({**moment, "recording_id": recording,
+                                               "source_time": block["start"] + offset})
+                        break
+        recent_moments.sort(key=lambda moment: moment["source_time"], reverse=True)
         totals["transcribed"] = sum(s=="faster-whisper" for s in jobs.values())
         totals["waiting"] = sum(s in ("queued","failed") for s in jobs.values())
         totals["stub"] = sum(s=="stub" for s in jobs.values())
@@ -372,6 +429,7 @@ class DayIndex:
             except (sqlite3.Error, ValueError):
                 pass
         return {"day":day.isoformat(),"start":lower,"end":upper,"blocks":blocks,"totals":totals,
+                "speech_blocks":speech_blocks,"moments":recent_moments[:3],"moment_count":len(recent_moments),
                 "summary":{"people":sorted(people),"topics":[w for w,_ in sorted(topics.items(), key=lambda x:(-x[1],x[0]))[:6]],
                            "reviews":reviews}}
 
@@ -425,6 +483,11 @@ class DashboardStatus:
         with self.store.connect() as db:
             row = db.execute("SELECT seen_at,payload FROM device_status WHERE device_id=?", (device,)).fetchone()
             last_upload = db.execute("SELECT MAX(ingested_at) FROM segments WHERE device_id=?", (device,)).fetchone()[0]
+            event_rows = db.execute("""SELECT happened,device_id,code,source FROM failures
+                WHERE device_id=? OR device_id IS NULL ORDER BY id DESC LIMIT 12""", (device,)).fetchall()
+            report = json.loads(row["payload"]) if row else None
+            events = [describe_event(dict(event), report, row["seen_at"] if row else None, last_upload)
+                      for event in event_rows]
             paused = bool(db.execute("SELECT paused FROM worker_control WHERE id=1").fetchone()[0])
         versions = []
         for name in ("after-dock.sqlite3", "after-dock.sqlite3-wal"):
@@ -695,13 +758,53 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
     def review_css():
         return FileResponse(ASSETS / "review.css", media_type="text/css")
 
+    @app.get("/workspace.css")
+    def workspace_css():
+        return FileResponse(ASSETS / "workspace.css", media_type="text/css")
+
     @app.get("/api/status")
     def status_strip(device: Identifier | None = None):
         return status.snapshot(device)
 
     @app.get("/api/day/{device}")
     def recording_day(device: Identifier, day: date):
-        return day_index.day(device,day)
+        result = day_index.day(device, day)
+        with store.connect() as connection:
+            pending, retrying = pending_proposals(store.root, connection, device)
+        approvals = approvals_for_day(pending, result["blocks"])
+        trusted = [block for block in result["blocks"] if not block["uncertain"]]
+        ids = {block["recording"] for block in trusted}
+        conversations = [group for group in day_index.conversations(device, set())
+                         if any(rec["recording_id"] in ids for rec in group["recordings"])] if ids else []
+        result.update(approvals=approvals[:3], approval_count=len(approvals),
+                      adapter_offline=not (hermes_adapter and remote_origin) or retrying,
+                      captured_seconds=sum(block["end"]-block["start"] for block in trusted),
+                      conversation_count=len(conversations), conversations=conversations[:4])
+        return result
+
+    @app.get("/api/conversations/{device}")
+    def conversations(device: Identifier, view: Literal["conversations", "raw"] = "conversations",
+                      filter: Literal["all", "speech", "review"] = "speech", page: int = 1):
+        if not 1 <= page <= 10000:
+            raise Rejected(422, "INVALID_PAGE", "Choose a page between 1 and 10,000")
+        review_ids = set()
+        if filter == "review":
+            with store.connect() as connection:
+                items, _ = pending_proposals(store.root, connection, device)
+            review_ids = {span["recording"] for item in items for span in item["sources"]}
+        groups = day_index.conversations(device, review_ids)
+        if view == "raw":
+            rows = sorted((rec for group in groups for rec in group["recordings"]),
+                          key=lambda rec: rec["order"])
+            if filter == "speech":
+                rows = [rec for rec in rows if rec["speech"] == "words"]
+            elif filter == "review":
+                rows = [rec for rec in rows if rec["needs_review"]]
+        else:
+            rows = [group for group in groups if filter == "all" or group[
+                "speech" if filter == "speech" else "needs_review"]]
+        size = 25
+        return {"items": rows[(page-1)*size:page*size], "has_more": len(rows) > page*size}
 
     @app.get("/api/inbox/{device}")
     def review_inbox(device: Identifier, window: Identifier | None = None):
@@ -756,7 +859,13 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             days = connection.execute("SELECT retention_days FROM dashboard_policy WHERE id=1").fetchone()[0]
         requested = requested if requested is not None else (cards[0]["id"] if cards else None)
         recordings, more = day_index.page(requested,page,50)
+        by_device = {card["id"]: card for card in cards}
+        events = []
+        for row in failures:
+            card = by_device.get(row["device_id"], {})
+            events.append(describe_event(dict(row), card.get("status"), card.get("seen_at"), card.get("last_upload")))
         return {"devices": cards, "worker": worker_state(store, paused), "failures": [dict(row) for row in failures],
+                "events": events,
                 "recordings": recordings, "purge_pending": [dict(row) for row in purges],
                 "retention_days": days, "alerts": alerts(cards),
                 "pending_items": pending_snapshot[1] if pending_snapshot and time.monotonic() - pending_snapshot[0] < 120 else None,
@@ -885,9 +994,9 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
         day_index.ensure()
         with day_index.connect() as db:
             session = db.execute("SELECT seconds FROM session WHERE device=? AND recording=?",(device,recording)).fetchone()
-            bookmarks = [part["offset"]+mark/RATE for part in db.execute(
-                "SELECT marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq",(device,recording))
-                for mark in json.loads(part["marks"])]
+            parts = db.execute("SELECT seq,marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq",
+                               (device, recording)).fetchall()
+            bookmarks = [part["offset"]+mark/RATE for part in parts for mark in json.loads(part["marks"])]
         artifact_path = store.root / row["result_path"] if row["result_path"] else None
         artifact = sidecar(artifact_path) if artifact_path else {}
         provisional = row["result_engine"] == "speech-preview" or bool(artifact.get("provisional"))
@@ -913,6 +1022,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 "gaps":artifact.get("gaps", []),
                 "speech_gaps":artifact.get("speech_gaps", []),
                 "recording":{"seconds":session[0] if session else 0,"bookmarks":bookmarks,
+                             "chunks":[{"sequence":part["seq"],"offset":part["offset"]} for part in parts],
                              "playable":bool(row["result_path"] and row["done_revision"]==row["revision"] and not pruned)}}
 
     @app.put("/api/recordings/{device}/{recording}/speaker-feedback")

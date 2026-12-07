@@ -42,9 +42,9 @@ A return handoff should include:
 
 Codex compares returned changes with the original requirements, inspects the diff and actual evidence, and reruns focused checks when needed. Resolve discrepancies with engineering evidence and record decisions that future agents need. Use the existing branch and PR practice. Adopt shared naming, ownership, approval, and verification conventions when finalized.
 
-## Verified checkpoint · December 7, 2026, 1:25 AM ET
+## Verified checkpoint · December 7, 2026, 2:02 AM ET
 
-- Merged main is `dc483ddf0af099b99fc705d2f1a1ac4851c3a530` with PRs #8–#16 merged. This post-deploy polish PR is pending review.
+- Merged main is `e33ce46fcc00b792140e035a4b33cebcf4f3f039` (PR #17). The day workspace redesign is pending review. It adds read-time conversations, Home approval cards, and a Diagnostics drawer with no SQLite schema changes.
 - The live PC runs `ec73b049b2678d6bd82229f94e2740dc1ea7b212`, deployed December 7, 2026, at 1:17 AM ET with `work/deploy_wearable.py`. All four scheduled tasks passed verification and rollback was unnecessary.
 - The current deployment gate is Anthony's confirmation that the Board A bench test is complete and explicit authorization to deploy. Deploy compatible PC services before any optional 1.4.1 flash. Keep live Hermes task saving gated.
 - Preserve the existing roadmap toward reliable day-long capture and a trustworthy local dock-session review. Phone verification on Anthony's iPhone and physical docking acceptance remain owner-led checks.

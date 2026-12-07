@@ -79,6 +79,7 @@ class Config:
     collision_allowlist: tuple = ("AGENTS.md",)
     timeout: int = 120
     settle_seconds: int = 60
+    intake_host: str | None = None
 
     def __post_init__(self):
         for field in ("live_repo", "backup_root"):
@@ -105,9 +106,15 @@ class Reporter:
 
     def __call__(self, line):
         entry = f"{now()} {line}"
-        with self.path.open("a", encoding="utf-8") as handle:
-            print(entry, file=handle)
-        print(entry, flush=True)
+        try:
+            with self.path.open("a", encoding="utf-8") as handle:
+                print(entry, file=handle)
+        except OSError:
+            entry += " (deploy log could not be written)"
+        try:
+            print(entry, flush=True)
+        except OSError:
+            pass
 
 
 def run(args, label, cwd=None, ok=(0,), timeout=120):
@@ -208,6 +215,14 @@ def pending_files(git, target, allowlist):
     local = {}
     incoming = git.paths("ls-tree", "-rz", "--name-only", target)
     by_name = {name.casefold(): name for name in incoming}
+    tracked_names = {name.casefold() for name in git.paths("ls-files", "-z")}
+    candidates = {path.as_posix() for name in incoming for path in (Path(name), *Path(name).parents)
+                  if path != Path(".") and path.as_posix().casefold() not in tracked_names
+                  and ((git.root / path).is_symlink() or (git.root / path).exists())
+                  and (path == Path(name) or not (git.root / path).is_dir())}
+    for name in sorted(candidates):
+        if git.call("check-ignore", "-q", "--", name, ok=(0, 1)).returncode == 0:
+            raise DeployError("Gitignored checkout collision")
     incoming_dirs = {parent.as_posix().casefold() for name in incoming
                      for parent in Path(name).parents if parent != Path(".")}
     for name in git.paths("ls-files", "--others", "--exclude-standard", "-z"):
@@ -229,7 +244,7 @@ def pending_files(git, target, allowlist):
     return tracked, local
 
 
-def preserve(git, files, backup, moved, report):
+def preserve(git, files, backup, moved, stashed, report):
     tracked, collisions = files
     if tracked:
         patch = backup / "tracked-edits.patch"
@@ -244,6 +259,7 @@ def preserve(git, files, backup, moved, report):
                 shutil.copy2(path, dest)
         git.call("stash", "push", "-m", f"Wearable deploy {backup.name}", "--", *tracked)
         stash = git.text("rev-parse", "refs/stash")
+        stashed.append((stash, patch))
         report(f"Stash refs/stash ({stash}); patch {patch}")
         if tracked_edits(git):
             raise DeployError("Tracked changes remain after stash")
@@ -316,12 +332,18 @@ def restore_snapshot(folder, manifest, destination):
             (staged / name).replace(destination / name)
 
 
+def db_schema(path):
+    with open_readonly(path) as db:
+        return set(db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master"))
+
+
 def rehearse(cfg, git, target, python, temp, report):
     start = time.monotonic()
     source = git.archive(target, temp)
     data = temp / "data"
     before = snapshot(cfg.data_dir, data)
     verify_snapshot(data, before)
+    schemas = {name: db_schema(data / name) for name in DATABASES}
     sidecars = data / "segments"
     sidecars.mkdir()
     segment_dir = cfg.data_dir / "segments"
@@ -341,7 +363,10 @@ def rehearse(cfg, git, target, python, temp, report):
             counts = {table: size for table, size in counts.items() if table != "identity"}
         if any(after.get(table) != count for table, count in counts.items()):
             raise DeployError(f"Migration changed existing table counts for {name}")
-    report(f"Migration rehearsal passed for three databases ({time.monotonic()-start:.2f}s)")
+    changed = any(db_schema(data / name) != schemas[name] for name in DATABASES)
+    report(f"Migration rehearsal passed for three databases ({time.monotonic()-start:.2f}s); "
+           f"schema changed: {'yes' if changed else 'no'}")
+    return changed
 
 
 class WindowsServices:
@@ -447,10 +472,34 @@ $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop |
                            f"command sha256 {signature}")
         return reports
 
+    def shutdown_probe(self, python):
+        intake = self.actions[self.cfg.tasks[0]]["arguments"]
+        dashboard = self.actions[self.cfg.tasks[1]]["arguments"]
+
+        def option(args, name):
+            match = re.search(r'(?:^|\s)--' + name + r'\s+(?:"([^"]+)"|(\S+))(?:\s|$)', args)
+            return (match[1] or match[2]) if match else None
+
+        host = self.cfg.intake_host or option(intake, "host")
+        if not host:
+            raise DeployError("Intake host is missing from task action and config")
+        timeout = min(self.cfg.timeout, 300)
+        run([str(python), "-B", str(self.cfg.live_repo / "outputs/wait_for_shutdown.py"),
+             "--data-dir", str(self.cfg.data_dir), "--intake-host", host,
+             "--intake-port", option(intake, "port") or "8765",
+             "--dashboard-port", option(dashboard, "port") or "8766", "--timeout", str(timeout)],
+            "Shutdown resource probe", cwd=self.cfg.live_repo, timeout=timeout + 5)
+
     def change(self, action, names):
+        failed = []
         for name in names:
-            self.ps(f"{action}-ScheduledTask -TaskName '{name}' -ErrorAction Stop",
-                    f"{action} {name}")
+            try:
+                self.ps(f"{action}-ScheduledTask -TaskName '{name}' -ErrorAction Stop",
+                        f"{action} {name}")
+            except DeployError:
+                failed.append(name)
+        if failed:
+            raise DeployError(f"{action} failed for " + ", ".join(failed))
 
     def stop(self):
         inventory = self.inventory()
@@ -528,24 +577,95 @@ def wait_health(cfg, services, health, manifest, report, *, settle=False):
             return
 
 
+def failure_reason(error):
+    return str(error) if isinstance(error, DeployError) else type(error).__name__
+
+
+def rollback(cfg, services, health, git, previous, previous_manifest, backup, manifest,
+             schema_changed, target_checked_out, moved, stashed, report):
+    failures = []
+
+    def attempt(label, action):
+        try:
+            action()
+            return True
+        except (Exception, KeyboardInterrupt) as error:
+            failures.append(label)
+            report(f"Rollback {label} failed: {failure_reason(error)}")
+            return False
+
+    def save_failed_target():
+        folder = backup / "failed-target-databases"
+        copied = snapshot(cfg.data_dir, folder)
+        verify_snapshot(folder, copied)
+        (folder / "sha256-manifest.json").write_text(json.dumps(copied, indent=2), encoding="utf-8")
+        report(f"Saved verified failed-target databases at {folder}")
+
+    def restore_checkout():
+        if git.previous() != previous:
+            git.checkout(previous[1], previous[0])
+
+    try:
+        if attempt("stop", services.stop):
+            if target_checked_out:
+                attempt("save failed-target databases", save_failed_target)
+            restored_checkout = attempt("checkout", restore_checkout)
+            if target_checked_out and not restored_checkout:
+                report("Keeping current databases because the previous checkout could not be restored")
+            elif target_checked_out and schema_changed and manifest is not None:
+                report("Restoring post-stop databases because rehearsal detected a schema change")
+                attempt("restore databases", lambda: restore_snapshot(
+                    backup / "databases", manifest, cfg.data_dir))
+            elif target_checked_out:
+                report("Keeping current databases because rehearsal detected no schema change")
+            if restored_checkout:
+                for source, preserved in reversed(moved):
+                    def restore_file():
+                        if source.exists():
+                            raise DeployError("Preserved-file destination already exists")
+                        shutil.copy2(preserved, source)
+
+                    attempt(f"restore local file {source.name}", restore_file)
+                for stash, patch in stashed:
+                    if not attempt("apply stash", lambda: git.call("stash", "apply", "--index", stash)):
+                        report(f"Resolve the tracked edit from stash {stash}; patch {patch}")
+                    else:
+                        report(f"Reapplied tracked edits; kept stash {stash}; patch {patch}")
+        else:
+            report("Rollback skipped checkout and file/database writes because services did not stop")
+    finally:
+        if attempt("restart", services.start):
+            attempt("health verification", lambda: wait_health(
+                cfg, services, health, previous_manifest, report))
+    if failures:
+        report(f"ROLLBACK INCOMPLETE: {', '.join(failures)}; backup retained at {backup}")
+    else:
+        report(f"ROLLED BACK: live HEAD {previous[1]}")
+
+
 def deploy(cfg, target, dry_run, services, health=http_health, rehearsal=rehearse):
     cfg.backup_root.mkdir(parents=True, exist_ok=True)
-    backup = cfg.backup_root / timestamp()
-    backup.mkdir()
+    # mkdtemp allocates atomically even when two invocations share a timestamp.
+    backup = Path(tempfile.mkdtemp(prefix=f"{timestamp()}-", dir=cfg.backup_root))
     report = Reporter(backup / "deploy.log")
     report(f"Backup directory {backup}")
     phase = "preflight"
     previous = None
     stopped = False
-    started_target = False
+    target_checked_out = False
+    schema_changed = False
     manifest = None
     moved = []
+    stashed = []
     folder = backup / "databases"
     lock = cfg.backup_root / "deploy.lock"
     acquired = False
     try:
-        with lock.open("x"):
-            acquired = True
+        try:
+            with lock.open("x"):
+                acquired = True
+        except FileExistsError:
+            raise DeployError(f"Deployment lock already exists at {lock}; confirm no run is active before removing a stale lock") from None
         git = Git(cfg.live_repo)
         previous = git.previous()
         target = git.target(target)
@@ -564,7 +684,7 @@ def deploy(cfg, target, dry_run, services, health=http_health, rehearsal=rehears
 
         phase = "rehearsal"
         with tempfile.TemporaryDirectory(prefix="wearable-rehearsal-") as directory:
-            rehearsal(cfg, git, target, python, Path(directory), report)
+            schema_changed = rehearsal(cfg, git, target, python, Path(directory), report)
         if dry_run:
             report("DRY RUN PASS: stop tasks, verify backup, preserve local edits, detach target, start and verify")
             return True
@@ -582,38 +702,23 @@ def deploy(cfg, target, dry_run, services, health=http_health, rehearsal=rehears
         phase = "preserve local edits"
         if git.previous() != previous:
             raise DeployError("Live HEAD changed during rehearsal")
-        preserve(git, pending_files(git, target, cfg.collision_allowlist), backup, moved, report)
+        preserve(git, pending_files(git, target, cfg.collision_allowlist), backup, moved, stashed, report)
         phase = "checkout"
         git.checkout(target)
+        target_checked_out = True
+        phase = "shutdown resource probe"
+        services.shutdown_probe(python)
         phase = "startup"
-        started_target = True
         services.start()
         phase = "health verification"
         wait_health(cfg, services, health, True, report, settle=True)
         report(f"SUCCESS: live HEAD {git.sha()}; rollback not needed")
         return True
     except (Exception, KeyboardInterrupt) as error:
-        reason = str(error) if isinstance(error, DeployError) else type(error).__name__
-        report(f"FAILED during {phase}: {reason}")
+        report(f"FAILED during {phase}: {failure_reason(error)}")
         if stopped:
-            try:
-                services.stop()
-                if git.previous() != previous:
-                    git.checkout(previous[1], previous[0])
-                if manifest is not None:
-                    if started_target:
-                        report("Rollback restores the post-stop databases; rows written after restart can be lost")
-                    restore_snapshot(folder, manifest, cfg.data_dir)
-                for source, preserved in reversed(moved):
-                    if source.exists():
-                        raise DeployError("Rollback cannot overwrite an existing preserved-file destination")
-                    shutil.copy2(preserved, source)
-                services.start()
-                wait_health(cfg, services, health, previous_manifest, report)
-                report(f"ROLLED BACK: live HEAD {git.sha()}; tracked stash retained")
-            except (Exception, KeyboardInterrupt) as rollback_error:
-                reason = str(rollback_error) if isinstance(rollback_error, DeployError) else type(rollback_error).__name__
-                report(f"ROLLBACK FAILED: {reason}; backup retained at {backup}")
+            rollback(cfg, services, health, git, previous, previous_manifest, backup, manifest,
+                     schema_changed, target_checked_out, moved, stashed, report)
         return False
     finally:
         if acquired:

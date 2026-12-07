@@ -19,6 +19,7 @@ class Services:
         self.fixture = fixture
         self.events = []
         self.invalid_pair = False
+        self.probe_fails = False
 
     def capture(self):
         self.events.append("capture")
@@ -28,6 +29,10 @@ class Services:
 
     def stop(self):
         self.events.append("stop")
+
+    def shutdown_probe(self, python):
+        if self.probe_fails:
+            raise deploy.DeployError("Shutdown resource probe timed out")
 
     def start(self):
         self.events.append("start")
@@ -186,6 +191,7 @@ def inbox_db(root):
         self.git.call("branch", "prior", self.old)
         self.git.checkout(self.old, "refs/heads/prior")
         self.write("AGENTS.md", "Prior instructions")
+        self.write("README.md", "Prior tracked edit")
         def fail_on_new(manifest):
             if self.git.sha() == self.target:
                 raise deploy.DeployError("HTTP health check failed: /app.js")
@@ -195,11 +201,104 @@ def inbox_db(root):
         self.assert_rolled_back()
         self.assertEqual(self.git.text("symbolic-ref", "HEAD"), "refs/heads/prior")
         self.assertEqual((self.repo / "AGENTS.md").read_text(), "Prior instructions")
+        self.assertEqual((self.repo / "README.md").read_text(), "Prior tracked edit")
+        self.assertIn("Wearable deploy", self.git.text("stash", "list"))
+        self.assert_failed_target_rows()
 
     def test_missing_or_mismatched_pair_rolls_back(self):
         self.services.invalid_pair = True
         self.assertFalse(self.execute(health=self.health))
         self.assert_rolled_back()
+
+    def assert_failed_target_rows(self):
+        saved = self.backup / "failed-target-databases/intake.sqlite3"
+        with deploy.open_readonly(saved) as db:
+            self.assertEqual(db.execute("SELECT id FROM fixture ORDER BY id").fetchall(), [(1,), (2,)])
+
+    def test_no_schema_change_keeps_new_rows_and_saves_copy(self):
+        self.services.invalid_pair = True
+        with closing(sqlite3.connect(self.data / "dashboard-days.sqlite3")) as d, d:
+            d.execute("CREATE TABLE added (value INTEGER)")
+        with closing(sqlite3.connect(self.data / "after-dock.sqlite3")) as d, d:
+            d.execute("CREATE TABLE reviews (id INTEGER)")
+        self.assertFalse(self.execute(health=self.health))
+        self.assertEqual(self.git.sha(), self.old)
+        self.assertEqual(self.rows(), [(1,), (2,)])
+        self.assert_failed_target_rows()
+        self.assertIn("Keeping current databases", self.log)
+
+    def test_stop_failure_still_attempts_restart(self):
+        with patch.object(self.services, "stop", side_effect=deploy.DeployError("Stop refused")):
+            self.assertFalse(self.execute(health=self.health))
+        self.assertEqual(self.services.events[-1], "start")
+        self.assertIn("Rollback stop failed", self.log)
+
+    def test_checkout_failure_still_attempts_restart(self):
+        self.services.invalid_pair = True
+        checkout = deploy.Git.checkout
+        def fail_revert(git, sha, ref=""):
+            if sha == self.old:
+                raise deploy.DeployError("Checkout refused")
+            return checkout(git, sha, ref)
+
+        with patch.object(deploy.Git, "checkout", fail_revert):
+            self.assertFalse(self.execute(health=self.health))
+        self.assertEqual(self.services.events[-1], "start")
+        self.assertIn("Rollback checkout failed", self.log)
+
+    def test_restore_failure_still_attempts_restart(self):
+        self.services.invalid_pair = True
+        with patch.object(deploy, "restore_snapshot", side_effect=deploy.DeployError("Restore refused")):
+            self.assertFalse(self.execute(health=self.health))
+        self.assertEqual(self.services.events[-1], "start")
+        self.assertIn("Rollback restore databases failed", self.log)
+
+    def test_failed_snapshot_does_not_block_rollback(self):
+        self.services.invalid_pair = True
+        snapshot = deploy.snapshot
+        def fail_target(src, dest):
+            if dest.name == "failed-target-databases":
+                raise OSError(SECRET)
+            return snapshot(src, dest)
+        with patch.object(deploy, "snapshot", side_effect=fail_target):
+            self.assertFalse(self.execute(health=self.health))
+        self.assertEqual(self.rows(), [(1,)])
+        self.assertEqual(self.services.events[-1], "start")
+        self.assertIn("Rollback save failed-target databases failed", self.log)
+
+    def test_shutdown_timeout_rolls_back(self):
+        self.services.probe_fails = True
+        self.assertFalse(self.execute(health=self.health))
+        self.assertEqual(self.git.sha(), self.old)
+        self.assertEqual(self.services.events, ["capture", "stop", "stop", "start"])
+        self.assertIn("Shutdown resource probe timed out", self.log)
+
+    def test_interrupt_during_start_rolls_back(self):
+        start = self.services.start
+        def interrupt():
+            start()
+            if self.git.sha() == self.target:
+                raise KeyboardInterrupt
+
+        with patch.object(self.services, "start", side_effect=interrupt):
+            self.assertFalse(self.execute(health=self.health))
+        self.assert_rolled_back()
+        self.assertIn("KeyboardInterrupt", self.log)
+
+    def test_ignored_collision_refuses_before_stop(self):
+        (self.repo / ".git/info/exclude").write_text("collision.txt")
+        self.write("collision.txt", "Ignored local data")
+        self.assertFalse(self.execute(health=self.health))
+        self.assertEqual(self.services.events, ["capture"])
+        self.assertIn("Gitignored checkout collision", self.log)
+
+    def test_stale_lock_is_reported(self):
+        self.cfg.backup_root.mkdir()
+        lock = self.cfg.backup_root / "deploy.lock"
+        lock.touch()
+        self.assertFalse(self.execute(health=self.health))
+        self.assertIn(str(lock), self.log)
+        self.assertTrue(lock.exists())
 
     def assert_rolled_back(self):
         self.assertIn("ROLLED BACK", self.log)
@@ -231,6 +330,7 @@ class PairChecks(unittest.TestCase):
         child = {**parent, "pid": 11, "parent": 10, "path": r"C:\runtime\pythonw.exe", "bytes": 556 * 2**20}
         service.actions = {"Worker": task}
         for procs, good in (([parent, child], True), ([parent], False),
+                            ([parent, child, {**child, "pid": 12}], False),
                             ([parent, {**child, "cmd": raw + " mismatch"}], False),
                             ([parent, {**child, "parent": 99}], False)):
             with self.subTest(procs=len(procs), good=good), patch.object(
@@ -243,6 +343,93 @@ class PairChecks(unittest.TestCase):
                 else:
                     with self.assertRaises(deploy.DeployError):
                         service.verify()
+
+
+class WindowsInventoryChecks(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.cfg = deploy.Config(live_repo=root / "live", backup_root=root / "backups")
+        self.service = deploy.WindowsServices(self.cfg)
+        self.tasks = [
+            {"name": name, "state": "Running", "exe": r"C:\venv\pythonw.exe",
+             "directory": str(self.cfg.live_repo),
+             "arguments": f'service{i}.py --data-dir "{self.cfg.data_dir}" --host 127.0.0.1'}
+            for i, name in enumerate(self.cfg.tasks)
+        ]
+        task = self.tasks[0]
+        self.parent = {"pid": 10, "parent": 2, "exe": "pythonw.exe", "path": task["exe"],
+                       "cmd": f'"{task["exe"]}" {task["arguments"]}', "bytes": 0,
+                       "born": "2026-12-06T17:00:00.0000000-05:00"}
+        self.child = {**self.parent, "pid": 11, "parent": 10,
+                      "path": r"C:\runtime\pythonw.exe", "bytes": 556 * 2**20}
+
+    def inv(self, tasks=None, procs=()):
+        return {"tasks": self.tasks if tasks is None else tasks, "procs": list(procs)}
+
+    def capture(self):
+        with patch.object(self.service, "inventory", return_value=self.inv()):
+            self.service.capture()
+
+    def test_capture_rejects_missing_names_and_invalid_actions(self):
+        bad = [{**self.tasks[0], "arguments": "service.py --data-dir outside"}, *self.tasks[1:]]
+        forbidden = [{**self.tasks[0], "arguments": self.tasks[0]["arguments"] +
+                      " --hermes-task-adapter fixture"}, *self.tasks[1:]]
+        for tasks, error in ((self.tasks[:-1], "task names"), (bad, "directory differs"),
+                             (forbidden, "outside the expected")):
+            with patch.object(self.service, "inventory", return_value=self.inv(tasks)):
+                with self.assertRaisesRegex(deploy.DeployError, error):
+                    self.service.capture()
+
+    def test_stop_ends_only_exact_leftover(self):
+        self.capture()
+        ready = [{**task, "state": "Ready"} for task in self.tasks]
+        unrelated = {**self.child, "pid": 20, "cmd": self.child["cmd"] + " unrelated"}
+        states = [self.inv(procs=(self.parent, self.child))]
+        states += [self.inv(ready, (self.child, unrelated))] * 10
+        states += [self.inv(ready, (unrelated,))]
+        with patch.object(self.service, "inventory", side_effect=states), patch.object(
+            self.service, "ps"
+        ) as ps, patch.object(deploy.time, "sleep"):
+            self.service.stop()
+        scripts = [call.args[0] for call in ps.call_args_list]
+        self.assertEqual(len(scripts), 5)
+        self.assertIn(self.cfg.tasks[-1], scripts[0])
+        self.assertIn("Stop-Process -Id 11", scripts[-1])
+        self.assertIn(deploy.digest(self.child["cmd"].encode()), scripts[-1])
+        self.assertNotIn("Stop-Process -Id 20", scripts[-1])
+
+    def test_start_rejects_changed_action(self):
+        self.capture()
+        changed = [{**self.tasks[0], "arguments": "changed"}, *self.tasks[1:]]
+        with patch.object(self.service, "inventory", return_value=self.inv(changed)), patch.object(
+            self.service, "ps"
+        ) as ps:
+            with self.assertRaisesRegex(deploy.DeployError, "Task action changed"):
+                self.service.start()
+        ps.assert_not_called()
+
+    def test_shutdown_probe_uses_intake_task_host_and_target_script(self):
+        self.capture()
+        python = Path(sys.executable)
+        with patch.object(deploy, "run") as run:
+            self.service.shutdown_probe(python)
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[:3], [str(python), "-B",
+                                  str(self.cfg.live_repo / "outputs/wait_for_shutdown.py")])
+        self.assertEqual(cmd[cmd.index("--intake-host") + 1], "127.0.0.1")
+        self.assertEqual(run.call_args.kwargs["cwd"], self.cfg.live_repo)
+
+    def test_late_child_passes_within_timeout(self):
+        task = self.tasks[0]
+        self.service.actions = {task["name"]: task}
+        lines = []
+        with patch.object(self.service, "inventory", side_effect=[
+            self.inv([task], (self.parent,)), self.inv([task], (self.parent, self.child))
+        ]), patch.object(deploy.time, "sleep"):
+            deploy.wait_health(self.cfg, self.service, lambda _: ["HTTP 200"], True, lines.append)
+        self.assertIn("556.0 MiB", lines[0])
 
 
 if __name__ == "__main__":

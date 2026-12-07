@@ -25,7 +25,7 @@ import uvicorn
 from capture_time import recorded_order
 from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
-from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, stable_id
+from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, speaker_passages, stable_id
 from dashboard_review import alerts, retention
 from review_inbox import Decision, ManualRange, decide, digest, list_inbox, purge_sources, queue_range
 from hermes_handoff import LocalAdapter, set_paused as pause_handoff, sync as sync_handoff
@@ -507,8 +507,10 @@ def transcript(store, row, names, anthony_passages=(), not_anthony_passages=()):
     artifact = store.root / row["result_path"]
     spans = []
     contents = sidecar(artifact)
+    provisional = row["result_engine"] == "speech-preview" or bool(contents.get("provisional"))
+    fallback = "Unknown" if provisional else "Speaker 1"
     for span in contents.get("utterances", []):
-        key = span.get("speaker") or "Speaker 1"
+        key = span.get("speaker") or fallback
         item = {"id": key, "speaker": names.get(key, key),
                 "start_s": span["start_s"], "end_s": span["end_s"], "text": span["text"]}
         if "speaker_score" in span:
@@ -886,14 +888,26 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             bookmarks = [part["offset"]+mark/RATE for part in db.execute(
                 "SELECT marks,offset FROM span WHERE device=? AND recording=? ORDER BY seq",(device,recording))
                 for mark in json.loads(part["marks"])]
-        artifact = sidecar(store.root / row["result_path"]) if row["result_path"] else {}
+        artifact_path = store.root / row["result_path"] if row["result_path"] else None
+        artifact = sidecar(artifact_path) if artifact_path else {}
+        provisional = row["result_engine"] == "speech-preview" or bool(artifact.get("provisional"))
         stale_feedback = False
-        if artifact.get("speaker_feedback_hash"):
+        if not provisional and artifact.get("speaker_feedback_hash"):
+            sampled_at = artifact.get("speaker_feedback_sampled_at")
+            if sampled_at is None:
+                try:
+                    sampled_at = artifact_path.stat().st_mtime
+                except OSError:
+                    sampled_at = time.time()
             with store.connect() as db:
-                stale_feedback = artifact["speaker_feedback_hash"] != speaker_feedback_hash(
+                newer = db.execute("""SELECT 1 FROM recording_annotations
+                    WHERE device_id=? AND recording_id<>?
+                    AND json_extract(payload,'$.speaker_feedback_changed_at')>? LIMIT 1""",
+                    (device, recording, sampled_at)).fetchone()
+                stale_feedback = bool(newer) and artifact["speaker_feedback_hash"] != speaker_feedback_hash(
                     confirmed_speaker_rows(db, device, recording))
         return {"annotation":annotation,"spans":transcript(store,row,annotation["speakers"],annotation.get("anthony_passages", ()), annotation.get("not_anthony_passages", ())),
-                "provisional": row["result_engine"] == "speech-preview" or bool(artifact.get("provisional")),
+                "provisional": provisional,
                 "speaker_feedback_stale": stale_feedback,
                 "capture_warnings": warnings,
                 "gaps":artifact.get("gaps", []),
@@ -916,6 +930,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
                               (device, recording)).fetchone()
             payload = json.loads(note["payload"]) if note else {"tag": "", "speakers": {}}
+            before = speaker_passages(payload)
             span = matches[0]
             field = "not_anthony_passages" if update.negative else "anthony_passages"
             other = "anthony_passages" if update.negative else "not_anthony_passages"
@@ -926,6 +941,8 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 passages.append({field: span[field] for field in ("start_s", "end_s", "text")})
                 payload[other] = [entry for entry in payload.get(other, ()) if not passage_matches(span, entry)]
             payload[field] = passages
+            if speaker_passages(payload) != before:
+                payload["speaker_feedback_changed_at"] = time.time()
             db.execute("""INSERT INTO recording_annotations VALUES (?,?,?) ON CONFLICT(device_id,recording_id)
                           DO UPDATE SET payload=excluded.payload""", (device, recording, json.dumps(payload)))
         return {"saved": True}
@@ -954,10 +971,12 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                 if any(p["end_s"] <= p["start_s"] or sum(passage_matches(s, p) for s in spans) != 1
                        for p in payload["anthony_passages"]):
                     raise Rejected(409, "PASSAGE_CHANGED", "A corrected passage no longer matches the transcript")
-            elif note:
-                previous = json.loads(note["payload"])
-                if "anthony_passages" in previous:
-                    payload["anthony_passages"] = previous["anthony_passages"]
+            elif "anthony_passages" in previous:
+                payload["anthony_passages"] = previous["anthony_passages"]
+            if speaker_passages(payload) != speaker_passages(previous):
+                payload["speaker_feedback_changed_at"] = time.time()
+            elif "speaker_feedback_changed_at" in previous:
+                payload["speaker_feedback_changed_at"] = previous["speaker_feedback_changed_at"]
             db.execute("""INSERT INTO recording_annotations VALUES (?,?,?) ON CONFLICT(device_id,recording_id)
                           DO UPDATE SET payload=excluded.payload""",(device,recording,json.dumps(payload)))
         return {"saved": True}

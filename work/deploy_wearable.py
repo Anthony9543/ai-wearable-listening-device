@@ -148,14 +148,14 @@ def scrub_stderr(raw):
     return "\n".join(lines).strip()[-1750:]
 
 
-def run(args, label, cwd=None, ok=(0,), timeout=120):
+def run(args, label, cwd=None, ok=(0,), timeout=120, stderr_filter=scrub_stderr):
     try:
         result = subprocess.run(args, cwd=cwd, capture_output=True, timeout=timeout,
                                 env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
     except (OSError, subprocess.TimeoutExpired):
         raise DeployError(f"{label} could not run or timed out") from None
     if result.returncode not in ok:
-        detail = scrub_stderr(result.stderr)
+        detail = stderr_filter(result.stderr)
         message = f"{label} failed (exit {result.returncode})"
         raise DeployError(f"{message}\n{detail}" if detail else message)
     return result
@@ -532,6 +532,25 @@ $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop |
                 raise DeployError(f"Task data directory differs from backup source: {task['name']}")
         self.commands = {task["name"]: set() for task in inventory["tasks"]}
 
+        def option(task, name):
+            args = windows_argv("python.exe " + self.actions[task]["arguments"])[1:]
+            flag = "--" + name
+            for i, item in enumerate(args):
+                if item == flag and i + 1 < len(args):
+                    return args[i + 1]
+                if item.startswith(flag + "="):
+                    return item.partition("=")[2]
+            return ""
+
+        intake, dashboard = self.cfg.tasks[:2]
+        host = self.cfg.intake_host or option(intake, "host")
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", host):
+            raise DeployError("Missing or invalid intake shutdown-probe host")
+        ports = (option(intake, "port"), option(dashboard, "port"))
+        if any(not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535 for port in ports):
+            raise DeployError("Missing or invalid intake/dashboard shutdown-probe port")
+        self.shutdown_resources = (host, *(str(int(port)) for port in ports))
+
     def python(self):
         # A stale uv venv can have a python.exe file whose base interpreter
         # was removed. Test the candidate before selecting it for migrations.
@@ -570,22 +589,24 @@ $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop |
         return reports
 
     def shutdown_probe(self, python):
-        intake = self.actions[self.cfg.tasks[0]]["arguments"]
-        dashboard = self.actions[self.cfg.tasks[1]]["arguments"]
-
-        def option(args, name):
-            match = re.search(r'(?:^|\s)--' + name + r'\s+(?:"([^"]+)"|(\S+))(?:\s|$)', args)
-            return (match[1] or match[2]) if match else None
-
-        host = self.cfg.intake_host or option(intake, "host")
-        if not host:
-            raise DeployError("Intake host is missing from task action and config")
+        host, intake_port, dashboard_port = self.shutdown_resources
         timeout = min(self.cfg.timeout, 300)
+        resources = {f"{host}:{intake_port}", f"127.0.0.1:{dashboard_port}", "after-dock.lock"}
+
+        def unavailable(raw):
+            marker = "Still unavailable: "
+            for line in reversed(raw.decode("utf-8", errors="replace").splitlines()):
+                if marker in line:
+                    reported = [item.strip() for item in line.split(marker, 1)[1].split(",")]
+                    blocked = [item for item in reported if item in resources]
+                    if blocked:
+                        return marker + ", ".join(blocked)
+            return ""
+
         run([str(python), "-B", str(self.cfg.live_repo / "outputs/wait_for_shutdown.py"),
              "--data-dir", str(self.cfg.data_dir), "--intake-host", host,
-             "--intake-port", option(intake, "port") or "8765",
-             "--dashboard-port", option(dashboard, "port") or "8766", "--timeout", str(timeout)],
-            "Shutdown resource probe", cwd=self.cfg.live_repo, timeout=timeout + 5)
+             "--intake-port", intake_port, "--dashboard-port", dashboard_port, "--timeout", str(timeout)],
+            "Shutdown resource probe", cwd=self.cfg.live_repo, timeout=timeout + 5, stderr_filter=unavailable)
 
     def change(self, action, names):
         failed = []
@@ -715,12 +736,23 @@ def rollback(cfg, services, health, git, previous, previous_manifest, backup, ma
             restored_checkout = attempt("checkout", restore_checkout)
             if target_checked_out and not restored_checkout:
                 report("Keeping current databases because the previous checkout could not be restored")
-            elif target_checked_out and schema_changed and manifest is not None:
-                report("Restoring post-stop databases because rehearsal detected a schema change")
-                attempt("restore databases", lambda: restore_snapshot(
-                    backup / "databases", manifest, cfg.data_dir))
-            elif target_checked_out:
-                report("Keeping current databases because rehearsal detected no schema change")
+            elif target_checked_out and manifest is not None:
+                current_schema_changed = True
+
+                def compare_schemas():
+                    nonlocal current_schema_changed
+                    current_schema_changed = any(
+                        db_schema(cfg.data_dir / name) != db_schema(backup / "databases" / name)
+                        for name in DATABASES
+                    )
+
+                attempt("compare database schemas", compare_schemas)
+                if schema_changed or current_schema_changed:
+                    report("Restoring post-stop databases after a schema change or unverifiable schema")
+                    attempt("restore databases", lambda: restore_snapshot(
+                        backup / "databases", manifest, cfg.data_dir))
+                else:
+                    report("Keeping current databases because rehearsal and current schemas are unchanged")
             if restored_checkout:
                 for source, preserved in reversed(moved):
                     def restore_file():
@@ -778,7 +810,11 @@ def deploy(cfg, target, dry_run, services, health=http_health, rehearsal=rehears
         previous_manifest = git.require_manifest(previous[1])
         if not git.require_manifest(target):
             raise DeployError("Target lacks the required dashboard manifest")
+        git.call("cat-file", "-e", f"{target}:outputs/wait_for_shutdown.py",
+                 label="Verify target shutdown probe exists")
         services.capture()
+        host, intake_port, dashboard_port = services.shutdown_resources
+        report(f"Shutdown probe: intake {host}:{intake_port}; dashboard 127.0.0.1:{dashboard_port}")
         wait_health(cfg, services, health, previous_manifest, report)
         python = services.python()
         if not python.is_file():

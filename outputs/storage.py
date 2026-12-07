@@ -150,11 +150,17 @@ def confirmed_speaker_rows(db, device, excluded):
         ORDER BY r.changed_at DESC,r.recording_id LIMIT 24""", (device, excluded)).fetchall()
 
 
-def speaker_feedback_hash(rows):
-    return stable_id('confirmation-windows-v3', *sorted((recording, artifact, tuple(
-        (kind, sorted((p["start_s"], p["end_s"], p["text"]) for p in json.loads(payload).get(kind, ())))
+def speaker_passages(payload):
+    return tuple(
+        (kind, sorted((p["start_s"], p["end_s"], p["text"]) for p in payload.get(kind, ())))
         for kind in ("anthony_passages", "not_anthony_passages")
-    )) for recording, artifact, payload in rows))
+    )
+
+
+def speaker_feedback_hash(rows):
+    return stable_id('confirmation-windows-v3', *sorted(
+        (recording, artifact, speaker_passages(json.loads(payload))) for recording, artifact, payload in rows
+    ))
 
 
 @contextmanager

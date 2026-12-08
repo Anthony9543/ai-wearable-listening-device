@@ -386,6 +386,7 @@ async function inboxDecision(card, action, text) {
     await api('/api/inbox/'+encodeURIComponent(device)+'/'+encodeURIComponent(window)+'/'+encodeURIComponent(card.dataset.item),
       'PUT',{action,version:Number(card.dataset.version),...(text===undefined?{}:{text})});
     dayCache.clear();
+    await pollStatus({refreshReview:false});
     if(viewName()==='inbox'&&selected===device&&inboxWindow===window)await renderInbox();
     if(viewName()==='home'&&selected===device)await renderDay();
     showNotice(action==='dismiss'?'Dismissed.':'Saved locally.');
@@ -464,13 +465,14 @@ byId('refresh').onclick=async event=>{
   } catch (error) { showNotice(error.message,true); }
   finally { button.disabled=false; }
 };
-selector.onchange=()=>{selected=selector.value;page=1;momentsPage=1;inboxWindow=null;strip=null;byId('results').hidden=true;showNotice('');refresh().catch(e=>showNotice(e.message,true));};
+selector.onchange=()=>{selected=selector.value;page=1;momentsPage=1;inboxWindow=null;strip=null;renderInboxBadge(0);byId('results').hidden=true;showNotice('');refresh().catch(e=>showNotice(e.message,true));};
 let lastView=viewName();
 window.addEventListener('hashchange',()=>{
   showNotice('');
   if(lastView!==viewName())page=1;
   lastView=viewName();
   render();
+  pollStatus();
 });
 content.addEventListener('submit',event=>{
   if(event.target.id==='owner-name-form'){
@@ -801,20 +803,26 @@ byId('rail-worker').onclick=()=>{
   openDiagnostics();
   byId('worker-control')?.focus();
 };
-async function pollStatus() {
+function renderInboxBadge(pending) {
+  const navCount=byId('inbox-nav-count');
+  navCount.hidden=!pending;
+  navCount.textContent=pending>99?'99+':String(pending);
+  navCount.closest('a').setAttribute('aria-label',pending?'Review inbox, '+pending+' pending':'Review inbox');
+}
+async function pollStatus({refreshReview=true}={}) {
   const current=++statusRequest, device=selected;
   try {
     const response=await api('/api/status'+(device?'?device='+encodeURIComponent(device):''));
     if(current!==statusRequest || device!==selected) return;
     const old=strip?strip.last_upload:getDevice()?.last_upload;
     const oldReview=strip?.review_version;
-    strip=response;renderWorker(strip.worker);renderStatus();
-    if(viewName()==='inbox'&&oldReview!==response.review_version&&
+    strip=response;renderWorker(strip.worker);renderStatus();renderInboxBadge(response.pending_approvals??0);
+    if(refreshReview&&viewName()==='inbox'&&oldReview!==response.review_version&&
        !content.querySelector('.inbox-edit[open], .inbox-range[open]'))await renderInbox();
     if(old!==response.last_upload){
       for(const key of dayCache.keys()) if(key.startsWith(device+'/'))dayCache.delete(key);
       if(viewName()==='home'&&byId('day-picker'))await refresh();
-    } else if(oldReview!==response.review_version){
+    } else if(refreshReview&&oldReview!==response.review_version){
       for(const key of dayCache.keys()) if(key.startsWith(device+'/'))dayCache.delete(key);
       if(viewName()==='home'&&byId('day-picker'))await renderDay();
     }
@@ -939,11 +947,6 @@ async function renderDay() {
       '<div class="brief-empty"><p>No conversations captured yet '+dayName+'. Dock your wearable to sync.</p>'+
       '<button class="link-button" data-day-delta="-1">View previous day →</button></div>';
     const approvals=day?.approvals??[];
-    const navCount=byId('inbox-nav-count');
-    const pending=day?.approval_count??0;
-    navCount.hidden=!pending;
-    navCount.textContent=pending>99?'99+':String(pending);
-    navCount.closest('a').setAttribute('aria-label',pending?'Review inbox, '+pending+' pending':'Review inbox');
     byId('day-approvals').innerHTML=(day?.adapter_offline?'<p class="adapter-note">'+badge('Adapter offline · Queued safely')+'</p>':'')+
       (approvals.length?approvals.map(item=>'<article class="approval-row" data-item="'+escape(item.id)+
       '" data-version="'+item.version+'" data-window-id="'+escape(item.window)+'">'+

@@ -27,6 +27,7 @@ from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
 from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, speaker_passages, stable_id
 from dashboard_review import alerts, retention
+from speaker_passages import passage_matches, restore_passages
 from dashboard_day import CONVERSATION_GAP_SECONDS, approvals_for_day, describe_event, first_phrase, group_conversations, pending_proposals
 from review_inbox import Decision, ManualRange, decide, digest, list_inbox, purge_sources, queue_range
 from hermes_handoff import LocalAdapter, set_paused as pause_handoff, sync as sync_handoff
@@ -513,6 +514,7 @@ class DashboardStatus:
             events = [describe_event(dict(event), report, row["seen_at"] if row else None, last_upload)
                       for event in event_rows]
             paused = bool(db.execute("SELECT paused FROM worker_control WHERE id=1").fetchone()[0])
+            pending, _ = pending_proposals(self.store.root, db, device) if device else ([], False)
         versions = []
         for name in ("after-dock.sqlite3", "after-dock.sqlite3-wal"):
             with suppress(OSError):
@@ -521,7 +523,8 @@ class DashboardStatus:
         review_version = "/".join(versions) or None
         return {"intake_up":self.available, "storage_bytes":self.used, "review_version":review_version,
                 "device":json.loads(row["payload"]) if row else None, "seen_at":row["seen_at"] if row else last_upload,
-                "last_upload":last_upload, "worker":worker_state(self.store,paused), "events":events}
+                "last_upload":last_upload, "worker":worker_state(self.store,paused),
+                "pending_approvals": len(pending), "events": events}
 
 
 class SaveSettings(SettingsPatch):
@@ -582,12 +585,6 @@ class PendingSnapshot(BaseModel):
     items: list[PendingItem] = Field(max_length=20)
 
 
-def passage_matches(span, passage):
-    return (span["text"].strip().casefold() == passage["text"].strip().casefold() and
-            abs(span["start_s"] - passage["start_s"]) <= 0.5 and
-            abs(span["end_s"] - passage["end_s"]) <= 0.5)
-
-
 def transcript(store, row, names, anthony_passages=(), not_anthony_passages=()):
     if not row["result_path"]:
         return []
@@ -596,7 +593,12 @@ def transcript(store, row, names, anthony_passages=(), not_anthony_passages=()):
     contents = sidecar(artifact)
     provisional = row["result_engine"] == "speech-preview" or bool(contents.get("provisional"))
     fallback = "Unknown" if provisional else "Speaker 1"
-    for span in contents.get("utterances", []):
+    utterances = contents.get("utterances", [])
+    if provisional:
+        anthony_passages, not_anthony_passages = (), ()
+    else:
+        utterances = restore_passages(utterances, (*anthony_passages, *not_anthony_passages))
+    for span in utterances:
         key = span.get("speaker") or fallback
         item = {"id": key, "speaker": names.get(key, key),
                 "start_s": span["start_s"], "end_s": span["end_s"], "text": span["text"]}
@@ -1061,13 +1063,18 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
             if not row:
                 raise Rejected(404, "RECORDING_NOT_FOUND", "Recording not found")
             requested = update.model_dump(exclude={"confirmed", "negative"})
-            matches = [span for span in transcript(store, row, {})
-                       if all(span[field] == requested[field] for field in ("start_s","end_s","text"))]
-            if row["result_engine"] != "faster-whisper" or row["revision"] != row["done_revision"] or len(matches) != 1:
+            if (row["result_engine"] != "faster-whisper" or row["revision"] != row["done_revision"] or
+                    not row["result_path"] or sidecar(store.root / row["result_path"]).get("provisional")):
                 raise Rejected(409, "PASSAGE_CHANGED", "Refresh the transcript before confirming the speaker")
             note = db.execute("SELECT payload FROM recording_annotations WHERE device_id=? AND recording_id=?",
                               (device, recording)).fetchone()
             payload = json.loads(note["payload"]) if note else {"tag": "", "speakers": {}}
+            spans = transcript(store, row, {}, payload.get("anthony_passages", ()),
+                               payload.get("not_anthony_passages", ()))
+            matches = [span for span in spans
+                       if all(span[field] == requested[field] for field in ("start_s", "end_s", "text"))]
+            if len(matches) != 1:
+                raise Rejected(409, "PASSAGE_CHANGED", "Refresh the transcript before confirming the speaker")
             before = speaker_passages(payload)
             span = matches[0]
             field = "not_anthony_passages" if update.negative else "anthony_passages"
@@ -1105,7 +1112,8 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
                     raise Rejected(409, "PASSAGE_CHANGED", "Full transcript pending")
                 payload["not_anthony_passages"] = [entry for entry in payload.get("not_anthony_passages", ())
                     if not any(passage_matches(entry, confirmed) for confirmed in payload["anthony_passages"])]
-                spans = transcript(store, row, {})
+                spans = transcript(store, row, {}, previous.get("anthony_passages", ()),
+                                   previous.get("not_anthony_passages", ()))
                 if any(p["end_s"] <= p["start_s"] or sum(passage_matches(s, p) for s in spans) != 1
                        for p in payload["anthony_passages"]):
                     raise Rejected(409, "PASSAGE_CHANGED", "A corrected passage no longer matches the transcript")

@@ -158,6 +158,13 @@ class WorkspaceTests(unittest.TestCase):
 
                 yesterday=day(today-timedelta(days=1))
                 result=day(today)
+                def badge_count(device=DEVICE):
+                    response = client.get("/api/status", params={"device": device})
+                    self.assertEqual(response.status_code, 200)
+                    return response.json()["pending_approvals"]
+
+                self.assertEqual(badge_count(), 2)
+                self.assertEqual(badge_count("different"), 0)
                 self.assertEqual(yesterday["approval_count"],1)
                 self.assertEqual(result["approval_count"],1)
                 self.assertEqual(yesterday["speech_blocks"][0]["end"],midnight)
@@ -177,10 +184,12 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(client.get("/api/overview").json()["recordings"],[])
                 self.assertTrue(client.get("/api/overview?page=1").json()["recordings"])
                 self.assertNotIn("foreign",{r["recording_id"] for r in raw})
-                for action, item in (("keep",yesterday["approvals"][0]),("dismiss",result["approvals"][0])):
+                decisions = (("keep",yesterday["approvals"][0]),("dismiss",result["approvals"][0]))
+                for remaining, (action, item) in zip((1, 0), decisions):
                     url=f"/api/inbox/{DEVICE}/{item['window']}/{item['id']}"
                     response=client.put(url,headers=HEADERS,json={"action":action,"version":item["version"]})
                     self.assertEqual(response.status_code,200,response.json())
+                    self.assertEqual(badge_count(), remaining)
                 self.assertEqual(day(today)["approval_count"],0)
                 self.assertEqual(day(today-timedelta(days=1))["approval_count"],0)
             with closing(sqlite3.connect(root/"after-dock.sqlite3")) as db:

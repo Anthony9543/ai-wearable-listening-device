@@ -3,6 +3,7 @@
 <link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/wearable-icon.png">
 <title>Wearable · Hermes</title><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/review.css"><link rel="stylesheet" href="/workspace.css"><script type="module" src="/app.js"></script></head>
 <body>
+<div id="inset-probe" aria-hidden="true"></div>
 <a class="skip" href="#heading">Skip to dashboard content</a>
 <aside class="rail">
   <a class="brand" href="#home" aria-label="Wearable by Hermes, home"><span class="brand-icon" data-icon="wave"></span><span class="rail-label">Wearable<small>by Hermes</small></span></a>
@@ -25,14 +26,15 @@
   <div class="workspace-title"><button id="rail-toggle" type="button" aria-controls="primary-nav" aria-label="Collapse sidebar"><span data-icon="sidebar"></span></button>
     <div><h1 id="heading" tabindex="-1">Your day</h1><p id="page-description"></p></div>
   </div>
-  <button id="device-pill" class="device-pill" type="button" aria-haspopup="dialog"><span class="signal"></span>Wearable</button>
+  <div class="header-actions"><button id="device-pill" class="device-pill" type="button" aria-haspopup="dialog"><span class="signal"></span>Wearable</button>
+  <button id="refresh" type="button" aria-label="Refresh" title="Refresh"><span data-icon="sync"></span></button></div>
 </header>
 <div id="notice" role="status" hidden></div>
 <section id="search-area" hidden><form id="transcript-search" class="panel search-form"><label for="query">Search transcript text</label><div><input id="query" placeholder="Enter a word or phrase" maxlength="200" required><button class="primary">Search</button></div><label class="speaker-filter"><input id="search-mine" type="checkbox"> Moments I said</label></form><section id="results" class="panel spacer" hidden aria-live="polite"></section></section>
 <div id="content" aria-live="off" aria-busy="true"><span class="sr-only" role="status">Loading dashboard</span><div class="skeleton"></div><div class="skeleton tall"></div></div>
 </main>
 <dialog id="diagnostics" aria-labelledby="diagnostics-title"><header class="drawer-title"><form method="dialog"><button>Close</button></form><h2 id="diagnostics-title">Diagnostics</h2></header>
-  <div class="diagnostic-scroll"><div class="drawer-controls"><label for="device">Device</label><select id="device" hidden></select><button id="refresh" type="button">Refresh</button></div>
+  <div class="diagnostic-scroll"><div class="drawer-controls"><label for="device">Device</label><select id="device" hidden></select></div>
   <div id="diagnostic-content"></div></div>
 </dialog>
 <dialog id="transcript-dialog" aria-labelledby="transcript-title"><div id="transcript-detail"></div><form method="dialog" class="dialog-close"><button>Close</button></form></dialog>

@@ -200,42 +200,64 @@ dialog {max-width:calc(100vw - var(--safe-left) - var(--safe-right) - 16px);max-
 @media (max-width:760px) and (min-width:700px) {
   body {padding-left:calc(50px + var(--safe-left))}
 }
+#inset-probe {
+  position:fixed;visibility:hidden;pointer-events:none;
+  width:var(--safe-right);height:var(--safe-left);
+}
+.header-actions {display:flex;align-items:center;justify-content:flex-end;gap:6px;max-width:100%}
+.app-bar #refresh {width:44px;height:44px;flex:none;border:1px solid var(--border);border-radius:50%}
+.device-pill[data-sync-age=fresh] .signal {background:var(--good)}
+.device-pill[data-sync-age=stale] .signal {background:var(--warning)}
+.device-pill[data-sync-age=very-stale] .signal {background:var(--danger)}
+.auth-recovery summary {cursor:pointer;min-height:32px;display:list-item;padding-top:5px}
+:root:is([data-phone-nav=right],[data-phone-nav=bottom]) :is(.rail .brand,.rail-foot,#rail-toggle) {display:none}
+:root[data-phone-nav=bottom] body {padding:var(--safe-top) var(--safe-right) calc(var(--safe-bottom) + max(78px, var(--phone-nav-height, 0px) + 16px)) var(--safe-left)}
+:root[data-phone-nav=bottom] .rail {
+  inset:auto calc(var(--safe-right) + var(--nav-edge)) calc(var(--safe-bottom) + var(--nav-edge)) calc(var(--safe-left) + var(--nav-edge));
+  width:auto;padding:4px;border:1px solid var(--border);border-radius:24px;background:var(--bg-card);
+  box-shadow:0 8px 22px var(--shadow);container-type:inline-size;
+}
+@supports(backdrop-filter:blur(20px)) {:root[data-phone-nav=bottom] .rail {background:var(--glass);backdrop-filter:blur(20px)}}
+:root[data-phone-nav=bottom] .rail nav {grid-template-columns:repeat(6,minmax(0,1fr));gap:2px}
+:root[data-phone-nav=bottom] .rail nav a {min-width:44px;min-height:44px;justify-content:center;border-radius:16px;white-space:nowrap}
+:root[data-phone-nav=bottom] .rail nav .rail-label {white-space:nowrap;font-size:9px}
+:root[data-phone-nav=bottom] .nav-count {position:absolute;top:1px;right:1px;margin:0}
+@container (max-width:390px) {:root[data-phone-nav=bottom] .rail nav .rail-label {display:none!important}}
+@container (max-width:273px) {:root[data-phone-nav=bottom] .rail nav {grid-template-columns:repeat(3,minmax(0,1fr))}}
+:root[data-phone-nav=right] {
+  --rail-strip:max(var(--safe-right), calc(var(--bubble-size) + 16px));
+}
+:root[data-phone-nav=right][data-nav-in-strip] {--rail-strip:var(--safe-right)}
+:root[data-phone-nav=right] body {padding-right:var(--rail-strip);padding-left:var(--safe-left)}
+:root[data-phone-nav=right] .rail {
+  left:auto;right:calc((var(--rail-strip) - var(--bubble-size)) / 2);
+  bottom:calc(var(--safe-bottom) + var(--nav-edge));top:auto;
+  width:var(--bubble-size);padding:0;border:0;background:none;box-shadow:none;backdrop-filter:none;
+  max-height:calc(100dvh - var(--safe-top) - var(--safe-bottom) - 2 * var(--nav-edge));
+  overflow:auto;scrollbar-width:none;
+  overscroll-behavior:contain;
+}
+:root[data-phone-nav=right] .rail nav {grid-template-columns:1fr;gap:7px}
+:root[data-phone-nav=right] .rail nav a {
+  width:var(--bubble-size);height:var(--bubble-size);justify-content:center;padding:0;
+  border-radius:50%;border:1px solid var(--border);
+  background:var(--bg-elevated);box-shadow:inset 0 1px var(--glass-edge);
+}
+@supports(backdrop-filter:blur(20px)) {
+  :root[data-phone-nav=right] .rail nav a {background:var(--glass);backdrop-filter:blur(20px)}
+}
+:root[data-phone-nav=right] .rail nav a[aria-current=page] {background:var(--accent-soft);color:var(--accent)}
+:root[data-phone-nav=right] .rail nav .rail-label {display:none!important}
+:root[data-phone-nav=right] .nav-count {
+  min-width:8px;width:8px;height:8px;top:4px;right:5px;padding:0;font-size:0;
+}
+@media (max-height:400px) {
+  :root[data-phone-nav=right] .rail nav {gap:3px}
+  :root[data-phone-nav=right] .rail nav a {height:44px;min-height:44px}
+}
 @media(max-width:699px) {
-  body {padding:var(--safe-top) var(--safe-right) calc(var(--safe-bottom) + max(78px, var(--phone-nav-height, 0px) + 16px)) var(--safe-left)}
-  main {min-width:0;padding-inline:12px}
-  .rail {
-    inset:auto calc(var(--safe-right) + var(--nav-edge)) calc(var(--safe-bottom) + var(--nav-edge)) calc(var(--safe-left) + var(--nav-edge));
-    width:auto;padding:4px;border:1px solid var(--border);border-radius:24px;background:var(--bg-card);
-    box-shadow:0 8px 22px var(--shadow);container-type:inline-size;
-  }
-  @supports(backdrop-filter:blur(20px)) {.rail {background:var(--glass);backdrop-filter:blur(20px)}}
-  .rail nav {grid-template-columns:repeat(6,minmax(0,1fr));gap:2px}
-  .rail nav a {min-width:44px;min-height:44px;border-radius:16px;white-space:nowrap}
-  .rail nav .rail-label {white-space:nowrap;font-size:9px}
-  .nav-count {position:absolute;top:1px;right:1px;margin:0}
-  @container (max-width:390px) {.rail nav .rail-label {display:none!important}}
-  @container (max-width:273px) {.rail nav {grid-template-columns:repeat(3,minmax(0,1fr))}}
-  :root[data-phone-nav=right] body {padding-right:calc(var(--safe-right) + 65px);padding-bottom:var(--safe-bottom)}
-  :root[data-phone-nav=right] .rail {
-    left:auto;right:calc(var(--safe-right) + var(--nav-edge));bottom:calc(var(--safe-bottom) + var(--nav-edge));top:auto;
-    width:48px;padding:0;border:0;background:none;box-shadow:none;backdrop-filter:none;
-    max-height:calc(100dvh - var(--safe-top) - var(--safe-bottom) - 16px);overflow:auto;scrollbar-width:none;
-  }
-  :root[data-phone-nav=right] .rail nav {grid-template-columns:1fr;gap:7px}
-  :root[data-phone-nav=right] .rail nav a {
-    width:48px;height:48px;border-radius:50%;border:1px solid var(--border);
-    background:var(--bg-elevated);box-shadow:inset 0 1px var(--glass-edge);
-  }
-  @supports(backdrop-filter:blur(20px)) {
-    :root[data-phone-nav=right] .rail nav a {background:var(--glass);backdrop-filter:blur(20px)}
-  }
-  :root[data-phone-nav=right] .rail nav a[aria-current=page] {background:var(--accent-soft);color:var(--accent)}
-  :root[data-phone-nav=right] .rail nav .rail-label {display:none!important}
-  :root[data-phone-nav=right] .nav-count {
-    min-width:8px;width:8px;height:8px;top:4px;right:5px;padding:0;font-size:0;
-  }
-  :root[data-phone-nav=right] .app-bar {flex-wrap:wrap}
-  :root[data-phone-nav=right] .device-pill {flex:none}
+  :root:not([data-phone-nav=sidebar]) main {min-width:0;padding-inline:12px}
+  :root[data-phone-nav=right] .app-bar {align-items:flex-start}
   #diagnostics {left:calc(var(--safe-left) + 8px);width:auto}
   #diagnostics .drawer-group dl div {grid-template-columns:minmax(0,1fr);gap:1px}
   #diagnostics .drawer-group dl {gap:9px}
@@ -251,6 +273,6 @@ dialog {max-width:calc(100vw - var(--safe-left) - var(--safe-right) - 16px);max-
   .segmented {flex-wrap:wrap}
   .device-pill .pill-name {max-width:68px}
 }
-@media(max-width:420px) {
-  :root[data-phone-nav=right] .app-bar {align-items:flex-start;flex-wrap:wrap}
+@media(max-width:699px) {
+  .app-bar {flex-wrap:wrap;gap:8px}
 }

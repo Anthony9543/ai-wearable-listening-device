@@ -1,3 +1,4 @@
+import { navigationMode, RAIL_BUBBLE_PX, syncAgeState } from '/dashboard-state.mjs';
 
 const byId = id => document.getElementById(id);
 const content = byId('content'), selector = byId('device'), notice = byId('notice');
@@ -25,17 +26,25 @@ const icons = {
 const icon = key => '<svg aria-hidden="true" viewBox="0 0 24 24">'+icons[key]+'</svg>';
 for (const node of document.querySelectorAll('[data-icon]')) node.innerHTML = icon(node.dataset.icon);
 const navOverride=new URLSearchParams(location.search).get('nav');
+const insetProbe=byId('inset-probe');
+const root=document.documentElement;
+root.style.setProperty('--bubble-size', RAIL_BUBBLE_PX+'px');
 function syncPhoneNav(){
-  const inset=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-right'));
-  document.documentElement.dataset.phoneNav=navOverride==='right'||navOverride==='bottom'?
-    navOverride:inset>=20?'right':'bottom';
+  // Read resolved lengths from ordinary CSS properties, including env() on Safari.
+  const probe=getComputedStyle(insetProbe);
+  const right=parseFloat(probe.width), left=parseFloat(probe.height);
+  root.dataset.phoneNav=navigationMode({override:navOverride,width:innerWidth,height:innerHeight,right,left});
+  root.toggleAttribute('data-nav-in-strip',right>=RAIL_BUBBLE_PX);
 }
 syncPhoneNav();
 window.addEventListener('resize',syncPhoneNav);
 window.visualViewport?.addEventListener('resize',syncPhoneNav);
-const phoneNavObserver=new ResizeObserver(([entry])=>{
-  document.documentElement.style.setProperty('--phone-nav-height',entry.target.offsetHeight+'px');
+const phoneNavObserver=new ResizeObserver(entries=>{
+  if(entries.some(entry=>entry.target===insetProbe))syncPhoneNav();
+  const rail=document.querySelector('.rail');
+  root.style.setProperty('--phone-nav-height',rail.offsetHeight+'px');
 });
+phoneNavObserver.observe(insetProbe,{box:'border-box'});
 phoneNavObserver.observe(document.querySelector('.rail'));
 for(const dialog of document.querySelectorAll('dialog')){
   let onBackdrop=false;
@@ -130,7 +139,7 @@ function showNotice(text, error=false) {
   notice.hidden = !text;
   notice.classList.toggle('error', error);
 }
-async function refresh() {
+async function refresh({waitForStatus=false}={}) {
   const id=++loadId;
   const next=await api('/api/overview'+(selected?'?device='+encodeURIComponent(selected):''));
   if(id!==loadId)return;
@@ -140,7 +149,8 @@ async function refresh() {
   selector.hidden = data.devices.length === 0;
   dayCache.clear();
   render();
-  pollStatus();
+  const status=pollStatus();
+  if(waitForStatus) return status;
 }
 function getDevice() {return data.devices.find(d=>d.id===selected);}
 function remember(key, value) {
@@ -444,9 +454,14 @@ async function perform(action, message) {
   try { await action(); await refresh(); showNotice(message); }
   catch (error) { if (/Retry file removal/.test(error.message)) await refresh(); showNotice(error.message,true); }
 }
-byId('refresh').onclick=async ()=>{
-  try { await refresh(); showNotice('Updated.'); }
-  catch (error) { showNotice(error.message,true); }
+byId('refresh').onclick=async event=>{
+  const button=event.currentTarget;
+  button.disabled=true;
+  try {
+    const updated=await refresh({waitForStatus:true});
+    showNotice(updated?'Updated.':'Sync status could not refresh.',!updated);
+  } catch (error) { showNotice(error.message,true); }
+  finally { button.disabled=false; }
 };
 selector.onchange=()=>{selected=selector.value;page=1;momentsPage=1;inboxWindow=null;strip=null;byId('results').hidden=true;showNotice('');refresh().catch(e=>showNotice(e.message,true));};
 let lastView=viewName();
@@ -802,6 +817,7 @@ async function pollStatus() {
       for(const key of dayCache.keys()) if(key.startsWith(device+'/'))dayCache.delete(key);
       if(viewName()==='home'&&byId('day-picker'))await renderDay();
     }
+    return true;
   } catch {
     if(current===statusRequest){
       byId('device-pill').title='Status could not refresh. Open Diagnostics to try again.';
@@ -826,7 +842,7 @@ function renderStatus() {
   const last=strip?.last_upload??device?.last_upload;
   const state=report?.docked===true?'Docked':device?.seen_at||strip?.seen_at?'Online':'Awaiting sync';
   const pill=byId('device-pill');
-  pill.dataset.state=state==='Awaiting sync'?'offline':'running';
+  pill.dataset.syncAge=syncAgeState(last);
   pill.innerHTML='<span class="signal"></span><span class="pill-name">'+escape(name)+'</span><span class="pill-state">'+
     escape(state)+'</span>'+(last?'<small>Synced '+relativeMarkup(last)+'</small>':'');
   pill.title='Open device diagnostics';
@@ -876,7 +892,9 @@ function renderStatus() {
     '<section class="drawer-group"><h3>Event log</h3>'+warnings+
     (events.map(event=>'<div class="diagnostic-event"><p>'+escape(event.description)+
     (event.recovered?' '+badge('Recovered','good'):event.active?' '+badge('Active','error'):'')+
-    '</p><small>'+escape(stamp(event.happened))+' · '+escape(event.source)+'</small></div>').join('')||
+    '</p><small>'+escape(stamp(event.happened))+' · '+escape(event.source)+'</small>'+
+    (event.auth_recovery?'<details class="auth-recovery"><summary>Auth recovery</summary><p>'+
+      escape(event.auth_recovery)+'</p></details>':'')+'</div>').join('')||
     '<p class="hint">No recent events.</p>')+purges+'</section>';
   const samples=(data.battery??[]).filter(sample=>sample.time>=Date.now()/1000-86400);
   if(samples.length)mount.insertAdjacentHTML('beforeend','<section class="drawer-group"><h3>Battery history · 24 h</h3><ul class="battery-history">'+

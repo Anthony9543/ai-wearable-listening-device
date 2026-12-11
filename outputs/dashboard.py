@@ -521,7 +521,7 @@ class DashboardStatus:
         review_version = "/".join(versions) or None
         return {"intake_up":self.available, "storage_bytes":self.used, "review_version":review_version,
                 "device":json.loads(row["payload"]) if row else None, "seen_at":row["seen_at"] if row else last_upload,
-                "last_upload":last_upload, "worker":worker_state(self.store,paused)}
+                "last_upload":last_upload, "worker":worker_state(self.store,paused), "events":events}
 
 
 class SaveSettings(SettingsPatch):
@@ -769,6 +769,10 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
     @app.get("/app.js")
     def javascript():
         return FileResponse(ASSETS / "app.js", media_type="text/javascript")
+
+    @app.get("/dashboard-state.mjs")
+    def dashboard_state_script():
+        return FileResponse(ASSETS / "dashboard-state.mjs", media_type="text/javascript")
 
     @app.get("/theme.js")
     def theme_script():

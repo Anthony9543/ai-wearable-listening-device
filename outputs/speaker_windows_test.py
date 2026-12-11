@@ -7,11 +7,41 @@ import unittest
 import wave
 
 import numpy as np
-from speaker_labels import SpeakerLabeler, RATE
+from speaker_labels import SpeakerLabeler, Turn, RATE, unit
 from storage import speaker_feedback_hash, stable_id
 
 
 class SpeakerWindows(unittest.TestCase):
+    def labeler(self, embedding):
+        labeler = SpeakerLabeler.__new__(SpeakerLabeler)
+        labeler.reference = unit([1, 0, 0])
+        labeler.threshold = .55
+        labeler.embedder = SimpleNamespace(embedding=embedding)
+        return labeler
+
+    def test_mixed_long_turn_verifies_owner_even_when_whole_turn_fails(self):
+        labeler = self.labeler(lambda audio: unit([np.mean(audio), 1 - np.mean(audio), 0]))
+        audio = np.repeat([1., 1., 0., 0., 0., 0.], RATE)
+        raw = Turn(0, 6, 1)
+        self.assertLess(labeler.score_turn(audio, raw, [raw]), labeler.threshold)
+        turns = labeler.label_turns(audio, [raw])
+        self.assertEqual([t.speaker for t in turns], ["Anthony", "Other 1", "Other 1"])
+
+    def test_merge_matching_other_clusters_but_keep_second_voice_separate(self):
+        vectors = {0: unit([0, 1, 0]), 1: unit([.04, .95, .12]), 2: unit([0, .55, .84])}
+        labeler = self.labeler(lambda audio: vectors[int(np.mean(audio))])
+        audio = np.repeat([0, 1, 2, 1], RATE*4)
+        turns = labeler.label_turns(audio, [Turn(0, 4, 0), Turn(4, 8, 1), Turn(8, 12, 2), Turn(12, 16, 3)])
+        self.assertEqual([turn.speaker for turn in turns],
+                         ["Other 1"]*4 + ["Other 2"]*2 + ["Other 1"]*2)
+        self.assertEqual({turn.cluster for turn in turns if turn.speaker == "Other 1"}, {0})
+
+    def test_do_not_merge_simultaneous_clusters(self):
+        labeler = self.labeler(lambda _: unit([0,1,0]))
+        audio = np.zeros(10 * RATE)
+        turns = labeler.label_turns(audio, [Turn(0, 6, 0), Turn(5, 10, 1)])
+        self.assertEqual({t.speaker for t in turns if t.speaker != "Unknown"}, {"Other 1", "Other 2"})
+
     def test_single_cluster_and_bounds(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

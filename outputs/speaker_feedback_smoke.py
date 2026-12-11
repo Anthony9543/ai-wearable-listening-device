@@ -115,7 +115,54 @@ def run(root):
         assert labeler.feedback_reference is None
 
 
+def replay_feedback_boundaries(root):
+    store = Store(root)
+    seed(store, "resegmented", 1000)
+    path = f"/api/recordings/{DEVICE}/resegmented/"
+    with TestClient(create_app(root), base_url=ORIGIN) as client:
+        client.put(path+"speaker-feedback", headers=HEADERS, json=SPANS[0]).raise_for_status()
+        client.put(path+"speaker-feedback", headers=HEADERS,
+                   json={**SPANS[1], "negative": True}).raise_for_status()
+        assert client.post(path+"rerun", headers=HEADERS).json() == {"queued": True}
+        artifact = root/"processed"/"resegmented"/"fixture.json"
+        result = json.loads(artifact.read_text(encoding="utf-8"))
+        artifact = artifact.with_name("rerun.json")
+        result["utterances"] = [
+            {"start_s":0, "end_s":.7, "speaker":"Other 1", "text":"Sample",
+             "words":[{"start_s":0, "end_s":.7, "text":"Sample"}]},
+            {"start_s":.7, "end_s":5.5, "speaker":"Anthony", "text":"0. Sample 1. Sample 2.",
+             "words":[{"start_s":.7, "end_s":1.5, "text":" 0."},
+                      {"start_s":2, "end_s":3.5, "text":" Sample 1."},
+                      {"start_s":4, "end_s":5.5, "text":" Sample 2."}]},
+        ]
+        artifact.write_text(json.dumps(result), encoding="utf-8")
+        with store.connect() as db:
+            published = db.execute("""UPDATE recordings SET result_path=?, done_revision=revision
+                WHERE device_id=? AND recording_id='resegmented' AND work_epoch=1 AND done_revision=0""",
+                (artifact.relative_to(root).as_posix(), DEVICE))
+            assert published.rowcount == 1
+        spans = client.get(path+"transcript").json()["spans"]
+        assert [span["text"] for span in spans] == [span["text"] for span in SPANS]
+        assert [span.get("speaker_source") for span in spans] == ["owner_confirmed", "owner_negative", None]
+        assert spans[0]["speaker"] == "Anthony" and spans[1]["speaker"] == "Other speaker"
+        assert spans[2]["speaker"] == "Anthony"
+        labeler = SpeakerLabeler.__new__(SpeakerLabeler)
+        labeler.reference = unit([1, 0])
+        labeler.threshold = .55
+        labeler.embedder = SyntheticEmbedder()
+        assert len(labeler.feedback_embeddings(root, "processed/resegmented/rerun.json", SPANS[:1])) == 1
+        client.put(path+"speaker-feedback", headers=HEADERS,
+                   json={**SPANS[1], "negative": True, "confirmed": False}).raise_for_status()
+        assert not any(s.get("speaker_source") == "owner_negative" for s in client.get(path+"transcript").json()["spans"])
+        result["provisional"] = True
+        artifact.write_text(json.dumps(result), encoding="utf-8")
+        assert client.put(path+"speaker-feedback", headers=HEADERS, json=SPANS[0]).status_code == 409
+        assert not any(s.get("speaker_source") == "owner_confirmed" for s in client.get(path+"transcript").json()["spans"])
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         run(Path(directory))
-    print("PASS: confirmation, undo, enrollment guard, held-out adaptation, and retention")
+    with TemporaryDirectory() as directory:
+        replay_feedback_boundaries(Path(directory))
+    print("PASS: confirmation, undo, enrollment guard, held-out adaptation, retention, and split/merged passage anchors")

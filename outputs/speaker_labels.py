@@ -3,10 +3,12 @@ from dataclasses import dataclass, replace
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 import wave
 
 import numpy as np
+from speaker_passages import passage_matches, restore_passages
 from storage import confirmed_speaker_rows, speaker_feedback_hash
 
 
@@ -15,7 +17,11 @@ MODEL_DIR = ROOT / "work" / "speaker-models"
 VOICEPRINT = ROOT / "work" / "wearable-private" / "voiceprint-anthony.npy"
 RATE = 16000
 MIN_TURN = 1.0
-VERIFY_WINDOW = 2.0
+VERIFY_WINDOW = 2.5
+OTHER_MERGE_THRESHOLD = 0.65
+OTHER_MIN_WINDOWS = 2
+OTHER_WINDOW_LIMIT = 8
+OTHER_OVERLAP_LIMIT = 0.25
 DEFAULT_THRESHOLD = 0.55
 DEFAULT_CLUSTER_THRESHOLD = 0.5
 MIN_CONFIRMED_EXAMPLES = 5
@@ -201,17 +207,16 @@ class SpeakerLabeler:
         if wav.parent != path.parent or wav.suffix.lower() != ".wav":
             return []
         verified = []
-        stamps = {(span["start_s"], span["end_s"], span["text"]) for span in result["utterances"]}
+        spans = restore_passages(result["utterances"], passages)
         with wave.open(str(wav), "rb") as stream:
             if (stream.getframerate(), stream.getnchannels(), stream.getsampwidth()) != (RATE, 1, 2):
                 return []
             for start, end, text in sorted({(p["start_s"], p["end_s"], p["text"]) for p in passages}):
-                matches = [(left, right) for left, right, words in stamps
-                           if words.strip().casefold() == text.strip().casefold()
-                           and abs(left - start) <= .5 and abs(right - end) <= .5]
+                mark = {"start_s": start, "end_s": end, "text": text}
+                matches = {(span["start_s"], span["end_s"]) for span in spans if passage_matches(span, mark)}
                 if len(matches) != 1:
                     continue
-                start, end = matches[0]
+                start, end = next(iter(matches))
                 if end - start < 1.0:
                     continue
                 if len({turn["cluster"] for turn in result.get("speaker_turns", ())
@@ -252,33 +257,32 @@ class SpeakerLabeler:
         result = self.diarizer.process(padded).sort_by_start_time()
         turns = [Turn(max(0, t.start), min(duration, t.end), t.speaker)
                  for t in result if min(duration, t.end) > max(0, t.start)]
-        others = {}
+        return self.label_turns(audio, turns)
+
+    def label_turns(self, audio, turns):
+        """Verify short windows even when a long mixed turn scores below threshold."""
         labeled = []
+        evidence = {}
         for turn, peers in overlapping(turns, turns):
-            turn.speaker_score = self.score_turn(audio, turn, peers)
-            if turn.speaker_score is None:
-                labeled.append(turn)
-            elif turn.speaker_score < self.threshold:
-                turn.speaker = others.setdefault(turn.cluster, f"Other {len(others) + 1}")
-                labeled.append(turn)
-            else:
-                # A merged diarization turn can contain replies from someone else.
-                # Check shorter intervals before adding them to Moments I said.
-                length = turn.end_s - turn.start_s
-                count = max(1, round(length / VERIFY_WINDOW))
-                for index in range(count):
-                    part = replace(turn, start_s=turn.start_s + length * index / count,
-                                   end_s=turn.start_s + length * (index + 1) / count)
-                    if count > 1:
-                        part.speaker_score = self.score_turn(audio, part, peers)
-                    if part.speaker_score is not None and part.speaker_score >= self.threshold:
-                        part.speaker = "Anthony"
-                    elif part.speaker_score is not None:
-                        part.speaker = others.setdefault(part.cluster, f"Other {len(others) + 1}")
-                    labeled.append(part)
-        return sorted(labeled, key=lambda turn: turn.start_s)
+            start, end = turn.start_s, turn.end_s
+            count = max(1, math.ceil((end - start) / VERIFY_WINDOW))
+            for index in range(count):
+                part = replace(turn, start_s=start + (end - start) * index / count,
+                               end_s=start + (end - start) * (index + 1) / count, speaker="Unknown")
+                embedding = self.turn_embedding(audio, part, peers)
+                part.speaker_score = self.score_embedding(embedding) if embedding is not None else None
+                if part.speaker_score is not None:
+                    part.speaker = "Anthony" if part.speaker_score >= self.threshold else "Other"
+                    if part.speaker == "Other":
+                        evidence.setdefault(part.cluster, []).append(embedding)
+                labeled.append(part)
+        return merge_other_turns(labeled, evidence)
 
     def score_turn(self, audio, turn, peers):
+        embedding = self.turn_embedding(audio, turn, peers)
+        return self.score_embedding(embedding) if embedding is not None else None
+
+    def turn_embedding(self, audio, turn, peers):
         # Score only the longest continuous stretch clear of another speaker.
         start = turn.start_s
         clean = []
@@ -296,7 +300,12 @@ class SpeakerLabeler:
         center = (start + end) / 2
         left = max(start, center - 4)
         right = min(end, center + 4)
-        embedding = self.embedder.embedding(audio[round(left * RATE):round(right * RATE)])
+        try:
+            return self.embedder.embedding(audio[round(left * RATE):round(right * RATE)])
+        except ValueError:
+            return None
+
+    def score_embedding(self, embedding):
         primary = cosine(embedding, self.reference)
         return min(primary, self.threshold - 1e-6) if self.negative_veto(embedding) else primary
 
@@ -337,6 +346,50 @@ class SpeakerLabeler:
                 passage.update(speaker="Anthony", speaker_score=score, speaker_source=source)
                 for word in passage["words"]:
                     word.update(speaker="Anthony", speaker_score=score, speaker_source=source)
+
+
+def merge_other_turns(turns, evidence):
+    """Merge only supported, non-overlapping other-voice profiles."""
+    owners = {turn.cluster for turn in turns if turn.speaker == "Anthony"}
+    clusters = {}
+    for turn in turns:
+        clusters.setdefault(turn.cluster, []).append(turn)
+    profiles = {}
+    for cluster, windows in evidence.items():
+        if cluster in owners or len(windows) < OTHER_MIN_WINDOWS:
+            continue
+        # Spread evidence over the cluster instead of favoring its opening.
+        indices = np.linspace(0, len(windows) - 1, min(len(windows), OTHER_WINDOW_LIMIT), dtype=int)
+        try:
+            profiles[cluster] = unit(np.mean([windows[index] for index in indices], axis=0))
+        except ValueError:
+            continue
+
+    def overlap(left, right):
+        return any(min(a.end_s, b.end_s) - max(a.start_s, b.start_s) >= OTHER_OVERLAP_LIMIT
+                   for a, peers in overlapping(clusters[left], clusters[right]) for b in peers)
+
+    families = []
+    for cluster in clusters:
+        match = None
+        if cluster in profiles:
+            for family in families:
+                if all(peer in profiles and cosine(profiles[cluster], profiles[peer]) >= OTHER_MERGE_THRESHOLD
+                       and not overlap(cluster, peer) for peer in family):
+                    match = family
+                    break
+        if match is None:
+            families.append([cluster])
+        else:
+            match.append(cluster)
+    representative = {cluster: family[0] for family in families for cluster in family}
+    labels = {}
+    turns = sorted(turns, key=lambda item: item.start_s)
+    for turn in turns:
+        turn.cluster = representative[turn.cluster]
+        if turn.speaker == "Other":
+            turn.speaker = labels.setdefault(turn.cluster, f"Other {len(labels) + 1}")
+    return turns
 
 
 def overlapping(items, turns):

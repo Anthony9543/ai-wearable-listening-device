@@ -459,7 +459,8 @@ byId('refresh').onclick=async event=>{
   button.disabled=true;
   try {
     const updated=await refresh({waitForStatus:true});
-    showNotice(updated?'Updated.':'Sync status could not refresh.',!updated);
+    if(updated===true)showNotice('Updated.');
+    else if(updated===false)showNotice('Sync status could not refresh.',true);
   } catch (error) { showNotice(error.message,true); }
   finally { button.disabled=false; }
 };
@@ -819,9 +820,9 @@ async function pollStatus() {
     }
     return true;
   } catch {
-    if(current===statusRequest){
-      byId('device-pill').title='Status could not refresh. Open Diagnostics to try again.';
-    }
+    if(current!==statusRequest || device!==selected) return;
+    byId('device-pill').title='Status could not refresh. Open Diagnostics to try again.';
+    return false;
   }
 }
 function renderWorker(worker) {

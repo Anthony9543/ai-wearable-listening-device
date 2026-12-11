@@ -149,6 +149,10 @@ def backlog_screenshots(browser, root, port, dest, baseline):
         ))
     cases = (
         ("duo-closed", 520, 890, (30, 140, 28, 6), "", "right"),
+        ("portrait-360", 360, 800, (0, 0, 0, 0), "", "bottom"),
+        ("portrait-375", 375, 812, (0, 0, 0, 0), "", "bottom"),
+        ("portrait-390", 390, 844, (0, 0, 0, 0), "", "bottom"),
+        ("portrait-430", 430, 932, (0, 0, 0, 0), "", "bottom"),
         ("landscape-notched", 844, 390, (0, 47, 21, 47), "", "bottom"),
         ("short-landscape", 745, 320, (18, 55, 24, 0), "?nav=right", "right"),
         ("desktop-override", 1280, 800, (0, 0, 0, 0), "?nav=bottom", "bottom"),
@@ -164,6 +168,17 @@ def backlog_screenshots(browser, root, port, dest, baseline):
         if not baseline:
             assert page.locator("html").get_attribute("data-phone-nav") == expected, name
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), name
+            header = page.locator(".app-bar").bounding_box()
+            title = page.locator(".workspace-title").bounding_box()
+            refresh = page.locator("#refresh").bounding_box()
+            pill = page.locator("#device-pill").bounding_box()
+            assert refresh["height"]>=44 and refresh["width"]>=44, (name,refresh)
+            assert 0<=header["x"]+header["width"]-refresh["x"]-refresh["width"]<=16, (name,header,refresh)
+            assert title["y"]<=refresh["y"]+refresh["height"]/2<=title["y"]+title["height"], (name,title,refresh)
+            assert pill["x"]+pill["width"]<=refresh["x"], (name,pill,refresh)
+            assert pill["y"]<=refresh["y"]+refresh["height"]/2<=pill["y"]+pill["height"], (name,pill,refresh)
+            if width<700:
+                assert pill["width"]>=44 and pill["height"]>=44, (name,pill)
             rail = page.locator(".rail")
             buttons = [button.bounding_box() for button in page.locator("#primary-nav a").all()]
             assert len(buttons) == 6 and all(b["height"] >= 44 and b["width"] >= 44 for b in buttons)
@@ -172,11 +187,12 @@ def backlog_screenshots(browser, root, port, dest, baseline):
                 box = rail.bounding_box()
                 assert abs(box["x"] + box["width"]/2 - (width - right/2)) < .51, (name, box)
                 assert box["y"] >= top and box["y"]+box["height"] <= height-bottom, (name, box)
-                assert page.locator("main").bounding_box()["width"] <= width-right
+                content = page.locator("#content").bounding_box()
+                assert 0<=box["x"]-content["x"]-content["width"]<=12, (name,content,box)
                 rail.evaluate("(node) => node.scrollTop = node.scrollHeight")
-                assert buttons[-1]["height"] >= 44
                 last = page.locator("#primary-nav a").last.bounding_box()
-                assert last["y"] + last["height"] <= height-bottom
+                assert last["height"]>=44 and last["y"]>=box["y"], (name,last,box)
+                assert last["y"]+last["height"]<=box["y"]+box["height"]+.1, (name,last,box)
                 rail.evaluate("(node) => node.scrollTop = 0")
             else:
                 assert len({round(b["y"]) for b in buttons}) == 1, name
@@ -186,12 +202,41 @@ def backlog_screenshots(browser, root, port, dest, baseline):
             page.locator('html[data-phone-nav="bottom"]').wait_for(state="attached")
             page.evaluate("document.documentElement.style.removeProperty('--safe-right')")
             page.locator('html[data-phone-nav="right"]').wait_for(state="attached")
+            page.goto(f"http://127.0.0.1:{port}/?nav=right#home")
+            page.evaluate("document.documentElement.style.setProperty('--safe-right','0px')")
+            page.locator('html:not([data-nav-in-strip])').wait_for(state="attached")
+            rail = page.locator(".rail").bounding_box()
+            content = page.locator("#content").bounding_box()
+            assert abs(width-rail["x"]-rail["width"]-8)<.51
+            assert 0<=rail["x"]-content["x"]-content["width"]<=12
         if not baseline and name == "desktop-override":
             page.evaluate("window.refreshProbe = true")
             with page.expect_response(lambda response: "/api/status?" in response.url) as status:
                 page.get_by_role("button", name="Refresh", exact=True).click()
             assert status.value.ok
             assert page.evaluate("window.refreshProbe") is True
+            refresh = page.get_by_role("button", name="Refresh", exact=True)
+            page.get_by_text("Updated.", exact=True).wait_for()
+            page.evaluate("""() => {
+                const fetchStatus = window.fetch;
+                window.fetch = (url, ...args) => {
+                    if (new URL(url, location.href).pathname !== '/api/status') return fetchStatus(url, ...args);
+                    window.fetch = fetchStatus;
+                    return new Promise((_, reject) => {
+                        window.rejectRefresh = () => reject(new Error('Synthetic network failure'));
+                        document.documentElement.dataset.refreshHeld = 'true';
+                    });
+                };
+            }""")
+            refresh.click()
+            page.locator("html[data-refresh-held]").wait_for(state="attached")
+            with page.expect_response(lambda response: "/api/status?" in response.url) as newer_status:
+                page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            assert newer_status.value.ok
+            page.evaluate("window.rejectRefresh()")
+            page.locator("#refresh:enabled").wait_for()
+            assert page.get_by_text("Updated.", exact=True).is_visible()
+            assert not page.get_by_text("Sync status could not refresh.", exact=True).is_visible()
             page.locator("#device-pill").click()
             drawer = page.get_by_role("dialog", name="Diagnostics")
             selector = drawer.locator("#device")

@@ -204,7 +204,7 @@ dialog {max-width:calc(100vw - var(--safe-left) - var(--safe-right) - 16px);max-
   position:fixed;visibility:hidden;pointer-events:none;
   width:var(--safe-right);height:var(--safe-left);
 }
-.header-actions {display:flex;align-items:center;justify-content:flex-end;gap:6px;max-width:100%}
+.header-actions {display:flex;align-items:center;justify-content:flex-end;flex:none;gap:6px;margin-left:auto}
 .app-bar #refresh {width:44px;height:44px;flex:none;border:1px solid var(--border);border-radius:50%}
 .device-pill[data-sync-age=fresh] .signal {background:var(--good)}
 .device-pill[data-sync-age=stale] .signal {background:var(--warning)}
@@ -226,11 +226,12 @@ dialog {max-width:calc(100vw - var(--safe-left) - var(--safe-right) - 16px);max-
 @container (max-width:273px) {:root[data-phone-nav=bottom] .rail nav {grid-template-columns:repeat(3,minmax(0,1fr))}}
 :root[data-phone-nav=right] {
   --rail-strip:max(var(--safe-right), calc(var(--bubble-size) + 16px));
+  --rail-offset:calc((var(--rail-strip) - var(--bubble-size)) / 2);
 }
 :root[data-phone-nav=right][data-nav-in-strip] {--rail-strip:var(--safe-right)}
-:root[data-phone-nav=right] body {padding-right:var(--rail-strip);padding-left:var(--safe-left)}
+:root[data-phone-nav=right] body {padding-right:calc(var(--rail-offset) + var(--bubble-size));padding-left:var(--safe-left)}
 :root[data-phone-nav=right] .rail {
-  left:auto;right:calc((var(--rail-strip) - var(--bubble-size)) / 2);
+  left:auto;right:var(--rail-offset);
   bottom:calc(var(--safe-bottom) + var(--nav-edge));top:auto;
   width:var(--bubble-size);padding:0;border:0;background:none;box-shadow:none;backdrop-filter:none;
   max-height:calc(100dvh - var(--safe-top) - var(--safe-bottom) - 2 * var(--nav-edge));
@@ -257,7 +258,6 @@ dialog {max-width:calc(100vw - var(--safe-left) - var(--safe-right) - 16px);max-
 }
 @media(max-width:699px) {
   :root:not([data-phone-nav=sidebar]) main {min-width:0;padding-inline:12px}
-  :root[data-phone-nav=right] .app-bar {align-items:flex-start}
   #diagnostics {left:calc(var(--safe-left) + 8px);width:auto}
   #diagnostics .drawer-group dl div {grid-template-columns:minmax(0,1fr);gap:1px}
   #diagnostics .drawer-group dl {gap:9px}
@@ -273,6 +273,9 @@ dialog {max-width:calc(100vw - var(--safe-left) - var(--safe-right) - 16px);max-
   .segmented {flex-wrap:wrap}
   .device-pill .pill-name {max-width:68px}
 }
+:root[data-phone-nav=right] main {padding-right:var(--nav-edge)}
 @media(max-width:699px) {
-  .app-bar {flex-wrap:wrap;gap:8px}
+  .app-bar {gap:8px}
+  .workspace-title > div {min-width:0;overflow-wrap:anywhere}
+  .app-bar .device-pill {min-height:44px}
 }

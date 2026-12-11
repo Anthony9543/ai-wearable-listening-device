@@ -69,7 +69,7 @@ def reveal_source(page, recording):
     return button
 
 
-def run(root,dest,webkit=False,chrome=None):
+def run(root,dest,webkit=False,chrome=None,backlog_only=False):
     port=free_port()
     seed(root)
     server=uvicorn.Server(uvicorn.Config(create_app(root,port=port),host="127.0.0.1",port=port,log_level="error"))
@@ -82,6 +82,10 @@ def run(root,dest,webkit=False,chrome=None):
         with sync_playwright() as pw:
             browser=(pw.webkit.launch() if webkit else pw.chromium.launch(
                 executable_path=chrome))
+            if backlog_only:
+                backlog_screenshots(browser, root, port, dest, baseline=True)
+                browser.close()
+                return
             sizes=((375,812),) if webkit else ((360,800),(375,812),(430,932),(820,1180),(1280,800),(2560,1440))
             for width,height in sizes:
                 page=browser.new_page(viewport={"width":width,"height":height},color_scheme="dark")
@@ -126,10 +130,125 @@ def run(root,dest,webkit=False,chrome=None):
             if not webkit:
                 workspace_screenshots(browser, root, port, dest)
                 safe_area_screenshots(browser, root, port, dest)
+            backlog_screenshots(browser, root, port, dest, baseline=False)
             browser.close()
     finally:
         server.should_exit=True
         thread.join(10)
+
+
+def backlog_screenshots(browser, root, port, dest, baseline):
+    from dashboard_day_smoke import populate_workspace
+
+    device = populate_workspace(root)
+    with Store(root).connect() as db:
+        db.executemany("INSERT INTO failures(happened,device_id,code,source) VALUES (?,?,?,?)", (
+            (time.time()-600, device, "INVALID_SIGNATURE", "intake-status"),
+            (time.time()-500, device, "DEVICE_MISMATCH", "intake-upload"),
+            (time.time()-400, device, "UPLOAD_TRANSPORT", "device"),
+        ))
+    cases = (
+        ("duo-closed", 520, 890, (30, 140, 28, 6), "", "right"),
+        ("portrait-360", 360, 800, (0, 0, 0, 0), "", "bottom"),
+        ("portrait-375", 375, 812, (0, 0, 0, 0), "", "bottom"),
+        ("portrait-390", 390, 844, (0, 0, 0, 0), "", "bottom"),
+        ("portrait-430", 430, 932, (0, 0, 0, 0), "", "bottom"),
+        ("landscape-notched", 844, 390, (0, 47, 21, 47), "", "bottom"),
+        ("short-landscape", 745, 320, (18, 55, 24, 0), "?nav=right", "right"),
+        ("desktop-override", 1280, 800, (0, 0, 0, 0), "?nav=bottom", "bottom"),
+    )
+    for name, width, height, insets, query, expected in cases:
+        page = browser.new_page(viewport={"width": width, "height": height}, color_scheme="dark")
+        css = ":root{" + ";".join(f"--safe-{side}:{amount}px" for side, amount in
+                                  zip(("top", "right", "bottom", "left"), insets)) + "}"
+        page.route("**/workspace.css", lambda route: route.fulfill(
+            response=(response := route.fetch()), body=response.text() + css))
+        page.goto(f"http://127.0.0.1:{port}/{query}#home")
+        page.locator('#content[aria-busy="false"]').wait_for(state="attached")
+        if not baseline:
+            assert page.locator("html").get_attribute("data-phone-nav") == expected, name
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), name
+            header = page.locator(".app-bar").bounding_box()
+            title = page.locator(".workspace-title").bounding_box()
+            refresh = page.locator("#refresh").bounding_box()
+            pill = page.locator("#device-pill").bounding_box()
+            assert refresh["height"]>=44 and refresh["width"]>=44, (name,refresh)
+            assert 0<=header["x"]+header["width"]-refresh["x"]-refresh["width"]<=16, (name,header,refresh)
+            assert title["y"]<=refresh["y"]+refresh["height"]/2<=title["y"]+title["height"], (name,title,refresh)
+            assert pill["x"]+pill["width"]<=refresh["x"], (name,pill,refresh)
+            assert pill["y"]<=refresh["y"]+refresh["height"]/2<=pill["y"]+pill["height"], (name,pill,refresh)
+            if width<700:
+                assert pill["width"]>=44 and pill["height"]>=44, (name,pill)
+            rail = page.locator(".rail")
+            buttons = [button.bounding_box() for button in page.locator("#primary-nav a").all()]
+            assert len(buttons) == 6 and all(b["height"] >= 44 and b["width"] >= 44 for b in buttons)
+            if expected == "right":
+                top, right, bottom, _ = insets
+                box = rail.bounding_box()
+                assert abs(box["x"] + box["width"]/2 - (width - right/2)) < .51, (name, box)
+                assert box["y"] >= top and box["y"]+box["height"] <= height-bottom, (name, box)
+                content = page.locator("#content").bounding_box()
+                assert 0<=box["x"]-content["x"]-content["width"]<=12, (name,content,box)
+                rail.evaluate("(node) => node.scrollTop = node.scrollHeight")
+                last = page.locator("#primary-nav a").last.bounding_box()
+                assert last["height"]>=44 and last["y"]>=box["y"], (name,last,box)
+                assert last["y"]+last["height"]<=box["y"]+box["height"]+.1, (name,last,box)
+                rail.evaluate("(node) => node.scrollTop = 0")
+            else:
+                assert len({round(b["y"]) for b in buttons}) == 1, name
+        page.screenshot(path=str(dest/f"{name}.png"), animations="disabled")
+        if not baseline and name == "duo-closed":
+            page.evaluate("document.documentElement.style.setProperty('--safe-right','0px')")
+            page.locator('html[data-phone-nav="bottom"]').wait_for(state="attached")
+            page.evaluate("document.documentElement.style.removeProperty('--safe-right')")
+            page.locator('html[data-phone-nav="right"]').wait_for(state="attached")
+            page.goto(f"http://127.0.0.1:{port}/?nav=right#home")
+            page.evaluate("document.documentElement.style.setProperty('--safe-right','0px')")
+            page.locator('html:not([data-nav-in-strip])').wait_for(state="attached")
+            rail = page.locator(".rail").bounding_box()
+            content = page.locator("#content").bounding_box()
+            assert abs(width-rail["x"]-rail["width"]-8)<.51
+            assert 0<=rail["x"]-content["x"]-content["width"]<=12
+        if not baseline and name == "desktop-override":
+            page.evaluate("window.refreshProbe = true")
+            with page.expect_response(lambda response: "/api/status?" in response.url) as status:
+                page.get_by_role("button", name="Refresh", exact=True).click()
+            assert status.value.ok
+            assert page.evaluate("window.refreshProbe") is True
+            refresh = page.get_by_role("button", name="Refresh", exact=True)
+            page.get_by_text("Updated.", exact=True).wait_for()
+            page.evaluate("""() => {
+                const fetchStatus = window.fetch;
+                window.fetch = (url, ...args) => {
+                    if (new URL(url, location.href).pathname !== '/api/status') return fetchStatus(url, ...args);
+                    window.fetch = fetchStatus;
+                    return new Promise((_, reject) => {
+                        window.rejectRefresh = () => reject(new Error('Synthetic network failure'));
+                        document.documentElement.dataset.refreshHeld = 'true';
+                    });
+                };
+            }""")
+            refresh.click()
+            page.locator("html[data-refresh-held]").wait_for(state="attached")
+            with page.expect_response(lambda response: "/api/status?" in response.url) as newer_status:
+                page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            assert newer_status.value.ok
+            page.evaluate("window.rejectRefresh()")
+            page.locator("#refresh:enabled").wait_for()
+            assert page.get_by_text("Updated.", exact=True).is_visible()
+            assert not page.get_by_text("Sync status could not refresh.", exact=True).is_visible()
+            page.locator("#device-pill").click()
+            drawer = page.get_by_role("dialog", name="Diagnostics")
+            selector = drawer.locator("#device")
+            selector.select_option(device)
+            actions = drawer.get_by_text("Auth recovery", exact=True)
+            actions.nth(1).wait_for()
+            assert actions.count() == 2
+            for action in actions.all():
+                action.click()
+                assert action.locator("..").get_attribute("open") is not None
+        page.close()
+        print("PASS backlog", name, flush=True)
 
 
 def workspace_screenshots(browser, root, port, dest):
@@ -220,8 +339,13 @@ def safe_area_screenshots(browser, root, port, dest):
         page.locator(".brief-lead").wait_for()
         assert page.locator("html").get_attribute("data-phone-nav")==mode
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        nav=[safe(page.locator("#primary-nav a").nth(i)) for i in range(6)]
+        buttons=page.locator("#primary-nav a").all()
+        nav=[button.bounding_box() if mode=="right" else safe(button) for button in buttons]
         if mode=="right":
+            for box in nav:
+                assert box["width"]>=44 and box["height"]>=44
+                assert abs(box["x"]+box["width"]/2-(width-insets["right"]/2))<.51
+                assert insets["top"]<=box["y"]<=height-insets["bottom"]-box["height"]
             assert len({round(box["x"]) for box in nav})==1
             assert len({round(box["y"]) for box in nav})==6
             assert height-insets["bottom"]-12 <= nav[-1]["y"]+nav[-1]["height"]
@@ -320,6 +444,7 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("dest",type=Path)
     parser.add_argument("--webkit",action="store_true")
+    parser.add_argument("--backlog-baseline", action="store_true")
     args=parser.parse_args()
     chrome = None if args.webkit else find_chrome()
     if not args.webkit and chrome is None:
@@ -327,4 +452,4 @@ if __name__=="__main__":
         raise SystemExit(0)
     args.dest.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="wearable-layout-") as directory:
-        run(Path(directory),args.dest,args.webkit,chrome=chrome)
+        run(Path(directory),args.dest,args.webkit,chrome=chrome,backlog_only=args.backlog_baseline)

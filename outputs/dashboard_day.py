@@ -48,6 +48,12 @@ UPLOAD_EVENTS = set(EVENTS) - SD_EVENTS - {
     "UNKNOWN_SETTINGS_REVISION", "INVALID_SIGNATURE", "DEVICE_MISMATCH",
 }
 AUTH_EVENTS = {"INVALID_SIGNATURE", "DEVICE_MISMATCH"}
+AUTH_RECOVERY = {
+    **dict.fromkeys(AUTH_EVENTS, "Check that the wearable ID and its private configuration match the PC enrollment. Dock it again after checking, then refresh Diagnostics."),
+    "SECURE_CONTROL_REQUIRED": "Check that the board uses the provisioned HTTPS address and signed device controls, then dock it again.",
+    "SECURE_MIC_REQUIRED": "Check that the board uses the provisioned HTTPS address and signed microphone uploads, then dock it again.",
+    "STALE_CONTROL": "Dock the wearable so it can synchronize its clock, then refresh Diagnostics.",
+}
 
 
 def describe_event(event, status, seen_at, last_upload):
@@ -67,7 +73,8 @@ def describe_event(event, status, seen_at, last_upload):
         recovered = bool(upload_event and last_upload and last_upload > event["happened"]
                          and event.get("device_id"))
     return {**event, "description": EVENTS.get(code, code), "recovered": recovered,
-            "active": bool(status and status.get("last_error") == code and not recovered)}
+            "active": bool(status and status.get("last_error") == code and not recovered),
+            "auth_recovery": AUTH_RECOVERY.get(code)}
 
 
 def first_phrase(spans):

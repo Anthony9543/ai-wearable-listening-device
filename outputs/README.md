@@ -16,6 +16,8 @@ The separate below-normal-priority worker runs bundled offline Silero VAD on eac
 
 ## Phase 1b dashboard
 
+The top-right Refresh button updates the dashboard and sync status in place. Automatic navigation uses the right-side bubbles on a portrait screen with a wide, asymmetric right inset. Notched landscape phones use the bottom bar. If Safari reports no right inset on the closed Duo, append `?nav=right` before the page fragment (for example `/?nav=right#home`) for a reserved right-side rail. `?nav=bottom` forces the bottom bar. Both overrides work at every width.
+
 ### Phase 1c review
 
 The canonical first-flash source is [firmware/Phase1b/Wearable](firmware/Phase1b/Wearable/). On stable dock assertion, the device ends and flushes capture. It resumes after undocking if recording is enabled.

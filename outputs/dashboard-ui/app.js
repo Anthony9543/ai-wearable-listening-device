@@ -29,11 +29,15 @@ const navOverride=new URLSearchParams(location.search).get('nav');
 const insetProbe=byId('inset-probe');
 const root=document.documentElement;
 root.style.setProperty('--bubble-size', RAIL_BUBBLE_PX+'px');
+function navigationPreference() {
+  return remember('phone-nav') || 'auto';
+}
 function syncPhoneNav(){
   // Read resolved lengths from ordinary CSS properties, including env() on Safari.
   const probe=getComputedStyle(insetProbe);
   const right=parseFloat(probe.width), left=parseFloat(probe.height);
-  root.dataset.phoneNav=navigationMode({override:navOverride,width:innerWidth,height:innerHeight,right,left});
+  const override=navOverride==='right'||navOverride==='bottom'?navOverride:navigationPreference();
+  root.dataset.phoneNav=navigationMode({override,width:innerWidth,height:innerHeight,right,left});
   root.toggleAttribute('data-nav-in-strip',right>=RAIL_BUBBLE_PX);
 }
 syncPhoneNav();
@@ -273,6 +277,9 @@ function interfaceSettings(device) {
   return '<section class="panel inset"><h2>Interface</h2><div class="setting-row"><label for="theme">Appearance</label>'+
     '<select id="theme">'+Object.entries({dark:'Dark',light:'Light',system:'System'}).map(([key,title])=>
     '<option value="'+key+'"'+(key===window.wearableTheme.preference()?' selected':'')+'>'+title+'</option>').join('')+
+    '</select></div><div class="setting-row"><label for="phone-navigation">Phone navigation</label>'+
+    '<select id="phone-navigation">'+Object.entries({auto:'Automatic',right:'Duo · Bottom right',bottom:'Bottom tabs'}).map(([key,title])=>
+    '<option value="'+key+'"'+(key===navigationPreference()?' selected':'')+'>'+title+'</option>').join('')+
     '</select></div><form id="owner-name-form" class="setting-row"><label for="owner-name">Your display name</label>'+
     '<input id="owner-name" name="name" maxlength="40" required value="'+escape(ownerName())+'"><button>Save</button></form>'+(device?'<form id="display-name-form" class="setting-row"><label for="display-name">Device display name</label>'+
     '<input id="display-name" name="name" maxlength="40" required value="'+escape(deviceName(device))+'"><button>Save</button></form>':'')+'</section>';
@@ -1003,3 +1010,9 @@ refresh().then(openEvidenceLink).catch(()=>{
 });
 setInterval(()=>{if(!document.hidden)pollStatus();},30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollStatus();});
+
+document.addEventListener('change',event=>{
+  if(event.target.id!=='phone-navigation')return;
+  remember('phone-nav',event.target.value);
+  syncPhoneNav();
+});

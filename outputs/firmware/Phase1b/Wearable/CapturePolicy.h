@@ -118,6 +118,11 @@ class DockTransfer {
   unsigned chunks_ = 0;
 };
 
+constexpr int telemetryBatteryMv(int total, int minimum, int maximum, int readings) {
+  return readings > 0 && minimum >= 1500 && maximum <= 2175 && maximum - minimum <= 90
+      ? (total * 2 + readings / 2) / readings : 0;
+}
+
 class BatteryGuard {
  public:
   static constexpr bool validReading(int mv) { return mv >= 2500 && mv <= 4500; }

@@ -123,7 +123,7 @@ def create_app(data_dir, keys=None, *, allow_legacy_signed_upload=False):
 
     @app.get("/v1/time")
     async def server_time():
-        return {"unix_time": int(time.time()), "protocol": 2, "codecs": ["pcm_s16le", "ima_adpcm"]}
+        return {"unix_time": int(time.time()), "protocol": 2, "battery_status": 1, "codecs": ["pcm_s16le", "ima_adpcm"]}
 
     @app.post(ENDPOINT)
     async def upload(request: Request):

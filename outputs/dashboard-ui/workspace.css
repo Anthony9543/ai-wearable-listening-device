@@ -279,3 +279,16 @@ dialog {max-width:calc(100vw - var(--safe-left) - var(--safe-right) - 16px);max-
   .workspace-title > div {min-width:0;overflow-wrap:anywhere}
   .app-bar .device-pill {min-height:44px}
 }
+
+.battery-panel {margin-top:20px}
+.battery-panel canvas {display:block;width:100%;height:120px;color:var(--accent);background:var(--bg-elevated);border-radius:8px}
+.battery-axis,.battery-legend {display:flex;justify-content:space-between;gap:8px;color:var(--muted);font-size:12px}
+.battery-legend {justify-content:flex-start;flex-wrap:wrap;margin-top:8px}
+.battery-bands {position:relative;height:8px;background:var(--bg-elevated);overflow:hidden;margin:5px 0}
+.battery-bands span {position:absolute;inset-block:0;min-width:2px;background:var(--activity)}
+.battery-legend span::before {content:"";display:inline-block;width:8px;height:8px;margin-right:4px;background:var(--activity)}
+.battery-recording {--activity:var(--good)}
+.battery-sd_write {--activity:var(--warning)}
+.battery-wifi_connecting {--activity:var(--danger)}
+.battery-uploading {--activity:var(--accent)}
+.battery-idle {--activity:var(--muted)}

@@ -48,7 +48,9 @@ def observe_offset(db, device, boot, offset):
         return last[0]
     db.execute("""INSERT INTO boot_clock(device_id,boot_id,offset_ms) VALUES (?,?,?)
         ON CONFLICT(device_id,boot_id) DO UPDATE SET offset_ms=excluded.offset_ms""", (device, boot, offset))
-    db.execute("""UPDATE segments SET recorded_start_wall=(boot_ms+?)/1000.0,time_offset_ms=?,
+    db.execute("""UPDATE segments SET
+        recorded_start_wall=CASE WHEN time_source='synced' THEN COALESCE(synced_wall,recorded_start_wall)
+                                 ELSE (boot_ms+?)/1000.0 END,time_offset_ms=?,
         time_source=CASE WHEN time_source='synced' THEN 'synced' ELSE 'backdated' END
         WHERE device_id=? AND boot_id=? AND boot_ms IS NOT NULL""", (offset, offset, device, boot))
     return offset

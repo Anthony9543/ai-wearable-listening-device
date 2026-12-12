@@ -96,7 +96,7 @@ static_assert((micDmaDescriptors - 1) * micDmaFrames * 1000 / sampleRate >= 2000
               "Microphone DMA must hold at least two seconds with one descriptor in flight");
 constexpr size_t fullBytes = sampleRate * sampleBytes * 300;
 constexpr int batteryPin = 5;
-constexpr char firmwareVersion[] = "1.4.1";
+constexpr char firmwareVersion[] = "1.5.0";
 constexpr size_t blockBytes = 512;
 constexpr unsigned maxBookmarks = 128;
 constexpr uint32_t flushIntervalMs = 5000;
@@ -151,6 +151,14 @@ bool settingsFetched = false;
 bool initialSettingsAttempted = false;
 unsigned wifiAttempts = 0;
 std::atomic<unsigned> disconnectReason{0};
+constexpr char batteryActiveLog[] = "/sd/wearable-battery.log";
+constexpr char batterySendLog[] = "/sd/wearable-battery.pending";
+constexpr uint32_t batteryTelemetryMs = 60000;
+constexpr long maxBatteryLogBytes = 2 * 1024 * 1024;
+uint32_t batteryLoggedAt = 0;
+long batteryCursor = 0;
+bool batteryLogged = false, batteryBacklog = false;
+int batteryTelemetryMv = 0;
 bool batterySampled = false;
 int batteryAdcMv = 0;
 int batteryMv = 0;
@@ -683,6 +691,8 @@ bool openSegment() {
   return true;
 }
 
+void tickBatteryTelemetry(const char *activity);
+
 bool writeCaptureBytes(const uint8_t *data, size_t count) {
   if (!count) return true;
   const int64_t started = esp_timer_get_time();
@@ -891,6 +901,7 @@ void captureBlock() {
   bootSamples += count / sampleBytes;
   recordedThisWear = true;
   if (millis() - lastFlush >= flushIntervalMs) {
+    tickBatteryTelemetry("sd_write");
     if (!syncFile(activePcm)) {
       stopAfterWriteError();
       return;
@@ -1141,11 +1152,108 @@ bool sendNext(const QueuedChunk &chunk) {
   return true;
 }
 
-int sampleAdc() {
+int sampleAdc(bool telemetry = false) {
   analogSetPinAttenuation(batteryPin, ADC_11db);
-  int total = 0;
-  for (unsigned i = 0; i < 8; ++i) total += analogReadMilliVolts(batteryPin);
-  return (total + 4) / 8;
+  const int reads = telemetry ? 16 : 8;
+  int total = 0, low = 3300, high = 0;
+  for (int i = 0; i < reads; ++i) {
+    const int mv = analogReadMilliVolts(batteryPin);
+    low = min(low, mv);
+    high = max(high, mv);
+    total += mv;
+  }
+  if (telemetry) return CapturePolicy::telemetryBatteryMv(total, low, high, reads) / 2;
+  return high - low <= 90 ? (total + reads / 2) / reads : 0;
+}
+
+void tickBatteryTelemetry(const char *activity) {
+  if (!batterySense) return;
+  const uint32_t now = millis();
+  if (batteryLogged && now - batteryLoggedAt < batteryTelemetryMs) return;
+  batteryLogged = true;
+  batteryLoggedAt = now;
+  batteryTelemetryMv = sampleAdc(true) * 2;
+  if (!mounted || storageFull) return;
+  FILE *file = fopen(batteryActiveLog, "ab");
+  if (!file) return;
+  if (fseek(file, 0, SEEK_END) == 0 && ftell(file) < maxBatteryLogBytes) {
+    const auto uptime = static_cast<unsigned long long>(esp_timer_get_time() / 1000);
+    const auto wall = syncedClock() ? static_cast<unsigned long long>(time(nullptr)) * 1000 : 0;
+    const int rssi = docked && WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 1;
+    // Leading newline isolates a record interrupted by power loss.
+    fprintf(file, "\n%s,%llu,%llu,%d,%s,%d,%d\n", bootId.c_str(), uptime, wall,
+            batteryTelemetryMv, activity, rssi, int(docked));
+  }
+  if (fclose(file) != 0) Serial.println("Battery log write incomplete.");
+}
+
+struct BatteryBatch {
+  long next = 0;
+  bool opened = false;
+  bool finished = false;
+};
+
+BatteryBatch loadBatteryBatch(JsonDocument &report) {
+  if (access(batterySendLog, F_OK) != 0 && rename(batteryActiveLog, batterySendLog) != 0) {
+    batteryBacklog = false;
+    return {};
+  }
+  FILE *file = fopen(batterySendLog, "rb");
+  if (!file) {
+    batteryBacklog = false;
+    return {};
+  }
+  BatteryBatch batch;
+  if (fseek(file, batteryCursor, SEEK_SET) == 0) {
+    batch.opened = true;
+    JsonArray samples = report["battery_samples"].to<JsonArray>();
+    char line[144];
+    for (unsigned scanned = 0; scanned < 36 && samples.size() < 12 && fgets(line, sizeof line, file); ++scanned) {
+      char boot[64], activity[20];
+      unsigned long long uptime, wall;
+      int mv, rssi, wasDocked, consumed = 0;
+      if (sscanf(line, "%63[^,],%llu,%llu,%d,%19[^,],%d,%d%n",
+                 boot, &uptime, &wall, &mv, activity, &rssi, &wasDocked, &consumed) != 7 ||
+          strcmp(line + consumed, "\n") ||
+          (mv && (mv < 3000 || mv > 4350)) ||
+          (wall && (wall < 1767225600000ULL || wall >= 4102444800000ULL)) ||
+          uptime > INT64_MAX || strspn(boot, "0123456789abcdef-") != strlen(boot) ||
+          (strcmp(activity, "recording") && strcmp(activity, "sd_write") &&
+           strcmp(activity, "wifi_connecting") && strcmp(activity, "uploading") && strcmp(activity, "idle")))
+        continue;
+      JsonObject sample = samples.add<JsonObject>();
+      sample["boot_id"] = boot;
+      sample["uptime_ms"] = uptime;
+      if (wall) sample["wall_ms"] = wall;
+      if (mv) sample["mv"] = mv;
+      sample["activity"] = activity;
+      if (rssi >= -127 && rssi <= 0) sample["rssi"] = rssi;
+      sample["docked"] = wasDocked != 0;
+    }
+    batch.next = ftell(file);
+    batch.finished = feof(file);
+    if (ferror(file) || batch.next < 0) batch.opened = false;
+  }
+  fclose(file);
+  if (!batch.opened) {
+    report.remove("battery_samples");
+    batteryBacklog = false;
+  }
+  return batch;
+}
+
+void acceptBatteryBatch(const BatteryBatch &batch) {
+  if (!batch.opened) return;
+  batteryCursor = batch.next;
+  if (batch.finished) {
+    if (unlink(batterySendLog) != 0) {
+      batteryBacklog = false;
+      Serial.println("Acknowledged battery log could not be cleared.");
+      return;
+    }
+    batteryCursor = 0;
+  }
+  batteryBacklog = access(batterySendLog, F_OK) == 0 || access(batteryActiveLog, F_OK) == 0;
 }
 
 void tickUndockedBattery() {
@@ -1281,7 +1389,20 @@ bool sendDeviceStatus(int queued, bool legacy = false) {
   } else {
     report["bad_seal_groups"] = badSealGroups;
   }
-  const bool ok = deviceControl("/v1/device/status", report, response);
+  BatteryBatch batch;
+  if (!legacy && serverSupportsBatteryStatus()) {
+    report["battery_sense"] = batteryTelemetryMv ? "connected" : "not_connected";
+    report["battery_pct"] = nullptr;
+    if (batteryTelemetryMv) report["battery_pct"] = lipoPercent(batteryTelemetryMv);
+    else {
+      for (const char *field : {"battery_mv", "battery_adc_mv", "undocked_battery_mv",
+                                "undocked_battery_at_ms", "undocked_battery_boot_ms"})
+        report[field] = nullptr;
+    }
+    if (mounted) batch = loadBatteryBatch(report);
+  }
+  const bool ok = deviceControl("/v1/device/status", report, response) && response["stored"] == true;
+  if (ok) acceptBatteryBatch(batch);
   Serial.printf("Status stack watermark=%lu min_heap=%lu\n",
                 (unsigned long)uxTaskGetStackHighWaterMark(nullptr), (unsigned long)ESP.getMinFreeHeap());
   return ok;
@@ -1454,7 +1575,7 @@ void dockTick() {
   if (Config::useTls) {
     const bool newlyFetched = !settingsFetched && fetchDeviceSettings();
     settingsFetched = settingsFetched || newlyFetched;
-    if (!drainEndReported || newlyFetched) {
+    if (!drainEndReported || newlyFetched || (serverSupportsBatteryStatus() && batteryBacklog)) {
       drainEndReported = sendDeviceStatus(0);
       if (drainEndReported) chargeChanged = false;
     }
@@ -1464,6 +1585,7 @@ void dockTick() {
       return;
     }
   }
+  if (serverSupportsBatteryStatus() && batteryBacklog) return;
   uploadFault = false;
   closeUploadConnection();
   WiFi.setSleep(true);
@@ -1668,6 +1790,8 @@ void loop() {
   refreshLedMode();
   if (docked) {
     tickCharge();
+    tickBatteryTelemetry(radioSleepUntil ? "idle" : !wifiWasConnected ? "wifi_connecting" :
+                         draining ? "uploading" : "idle");
     buttonRaw = buttonPressed = buttonLongHandled = false;
     dockTick();
   } else {
@@ -1691,7 +1815,12 @@ void loop() {
           signal, released, captureFault || storageFull || recordingPaused || batteryGuard.low(),
           deviceSettings.enabled)) startCapture();
     }
-    if (capturing) captureBlock();
+    if (capturing) {
+      if (millis() - lastFlush < flushIntervalMs) tickBatteryTelemetry("recording");
+      captureBlock();
+    } else {
+      tickBatteryTelemetry("idle");
+    }
   }
   refreshLedMode();
   delay(capturing ? 1 : 25);

@@ -797,6 +797,7 @@ function home(){
     '<div id="day-conversations"></div></section>'+
     '<section class="panel"><div class="section-line"><h2>Recent moments</h2><a href="#moments">Moments ›</a></div>'+
     '<div id="day-moments"></div></section></div>'+
+    '<section class="panel battery-panel"><h2>Daily battery</h2><div id="day-battery"></div></section>'+
     '<section class="panel compact-device" id="home-device" aria-label="Device"></section>';
 }
 function openDiagnostics(){
@@ -823,13 +824,14 @@ async function pollStatus({refreshReview=true}={}) {
     if(current!==statusRequest || device!==selected) return;
     const old=strip?strip.last_upload:getDevice()?.last_upload;
     const oldReview=strip?.review_version;
+    const batteryChanged=response.device?.battery_sense && response.seen_at!==strip?.seen_at;
     strip=response;renderWorker(strip.worker);renderStatus();renderInboxBadge(response.pending_approvals??0);
     if(refreshReview&&viewName()==='inbox'&&oldReview!==response.review_version&&
        !content.querySelector('.inbox-edit[open], .inbox-range[open]'))await renderInbox();
     if(old!==response.last_upload){
       for(const key of dayCache.keys()) if(key.startsWith(device+'/'))dayCache.delete(key);
       if(viewName()==='home'&&byId('day-picker'))await refresh();
-    } else if(refreshReview&&oldReview!==response.review_version){
+    } else if(refreshReview&&(oldReview!==response.review_version||batteryChanged)){
       for(const key of dayCache.keys()) if(key.startsWith(device+'/'))dayCache.delete(key);
       if(viewName()==='home'&&byId('day-picker'))await renderDay();
     }
@@ -860,7 +862,10 @@ function renderStatus() {
   const pill=byId('device-pill');
   pill.dataset.syncAge=syncAgeState(last);
   pill.innerHTML='<span class="signal"></span><span class="pill-name">'+escape(name)+'</span><span class="pill-state">'+
-    escape(state)+'</span>'+(last?'<small>Synced '+relativeMarkup(last)+'</small>':'');
+    escape(state)+'</span>'+((last||Number.isFinite(report?.battery_pct))?'<small>'+
+      (last?'Synced '+relativeMarkup(last):'')+
+      (Number.isFinite(report?.battery_pct)?(last?' · ':'')+'<span aria-label="Estimated battery">'+report.battery_pct+'%</span>':'')+
+      '</small>':'');
   pill.title='Open device diagnostics';
   for(const option of selector.options)option.textContent=deviceName(data.devices.find(d=>d.id===option.value));
   const target=byId('home-device'), battery=report?.battery_pct;
@@ -977,11 +982,56 @@ async function renderDay() {
       '</strong><small>'+escape(moment.speaker||'Unknown')+' · '+escape(clock(moment.source_time))+'</small></span>'+icon('next')+'</button>'
     ).join('')||'<p class="hint">No moments for this day.</p>';
     renderTimeline(day);
+    renderBattery(day);
   }catch(error){
     if(generation===dayRequest&&byId('day-content')) {
-      for(const id of ['day-brief','day-approvals','day-content','day-conversations','day-moments'])
+      for(const id of ['day-brief','day-approvals','day-content','day-conversations','day-moments','day-battery'])
         byId(id).innerHTML='<p class="hint">Could not load this day. Refresh in Diagnostics to try again.</p>';
     }
+  }
+}
+const batteryActivities={recording:'Recording',sd_write:'SD write',wifi_connecting:'Wi-Fi connecting',
+  uploading:'Uploading',idle:'Idle'};
+function renderBattery(day) {
+  const mount=byId('day-battery'), monitor=day?.battery_monitor;
+  const samples=monitor?.samples??[];
+  const sense=strip?.device?.battery_sense??getDevice()?.status?.battery_sense;
+  const invalid=(selectedDay===localDay(new Date())&&sense==='not_connected')||
+    (samples.length>0&&samples.at(-1).mv==null);
+  const stats=invalid?'Battery sense not connected':
+    monitor?.percent!=null?'Estimated battery '+monitor.percent+'%':'No timed battery samples for this day.';
+  mount.innerHTML='<p class="hint">'+stats+
+    (invalid||monitor?.drain_per_hour==null?'':' · '+monitor.drain_per_hour+' percentage points/h · ~'+monitor.hours_remaining+' h remaining')+
+    '</p>';
+  if(!samples.some(sample=>sample.mv!=null))return;
+
+  const span=day.end-day.start, left=time=>100*(time-day.start)/span;
+  mount.insertAdjacentHTML('beforeend','<div class="battery-axis"><span>4.35 V</span><span>3.00 V</span></div>'+
+    '<canvas width="600" height="122" aria-label="Battery voltage by local time" role="img"></canvas>'+
+    '<div class="battery-bands" aria-label="Activity during battery samples"></div>'+
+    '<div class="battery-axis"><span>'+escape(clock(day.start))+'</span><span>'+escape(clock(day.end))+'</span></div>'+
+    '<div class="battery-legend">'+Object.entries(batteryActivities).map(([key,label])=>
+      '<span class="battery-'+key+'">'+label+'</span>').join('')+'</div>');
+  const canvas=mount.querySelector('canvas'), ctx=canvas.getContext('2d');
+  const bands=mount.querySelector('.battery-bands');
+  ctx.fillStyle=ctx.strokeStyle=getComputedStyle(canvas).color;
+  ctx.lineWidth=2;
+  let prev;
+  for(const sample of samples){
+    if(sample.mv==null){prev=null;continue;}
+    const x=left(sample.time)*6,y=119-(sample.mv-3000)/1350*116;
+    ctx.fillRect(x-1,y-1,2,2);
+    if(prev && sample.boot_id===prev.boot && sample.time-prev.time<=180){
+      ctx.beginPath();ctx.moveTo(prev.x,prev.y);ctx.lineTo(x,y);ctx.stroke();
+    }
+    prev={x,y,time:sample.time,boot:sample.boot_id};
+    const band=document.createElement('span');
+    band.className='battery-'+sample.activity;
+    band.style.left=left(sample.time)+'%';
+    band.style.width=(6000/span)+'%';
+    band.title=clock(sample.time)+' · '+batteryActivities[sample.activity]+' · '+(sample.mv/1000).toFixed(3)+' V'+
+      (sample.rssi==null?'':' · '+sample.rssi+' dBm');
+    bands.append(band);
   }
 }
 function renderTimeline(day) {

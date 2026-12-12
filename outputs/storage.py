@@ -10,6 +10,7 @@ import time
 from datetime import datetime
 
 from capture_time import captured_fields, reset_collided_clock
+from battery import SCHEMA as BATTERY_SCHEMA
 from protocol import Rejected, parse_metadata, sha256
 
 
@@ -196,7 +197,7 @@ class Store:
         with self.connect() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             old_fields = {row["name"] for row in connection.execute("PRAGMA table_info(segments)")}
-            connection.executescript(SCHEMA)
+            connection.executescript(SCHEMA + BATTERY_SCHEMA)
             connection.execute("BEGIN IMMEDIATE")
             if connection.execute("INSERT OR IGNORE INTO analysis_cache_control VALUES(1)").rowcount:
                 # PR #7 did not record the origin of a cached result.

@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from battery import BatterySample, save_samples
 from capture_time import observe_status
 from protocol import Identifier, Offset, Rejected, control_signature, unique_object
 
@@ -35,6 +36,8 @@ class SettingsPatch(BaseModel):
 
 class DeviceStatus(DeviceEnvelope):
     firmware_version: Identifier
+    battery_sense: Literal["connected", "not_connected"] | None = None
+    battery_samples: list[BatterySample] = Field(default_factory=list, max_length=12)
     boot_ms: Offset | None = None
     battery_mv: Annotated[int, Field(ge=0, le=6000)] | None
     battery_adc_mv: Annotated[int, Field(ge=0, le=3300)] | None
@@ -113,6 +116,9 @@ def save_status(store, model):
         optional = ("recorded_while_undocked", "uploading", "storage_full", "low_battery", "segment_source", "unrecovered_count", "drain_kib_s",
                     "drain_total", "drain_processed", "speech_pending", "speech_processed", "boot_ms", "terminal_recording", "bad_seal_groups")
         fields = model.model_dump(exclude={key for key in optional if getattr(model, key) is None})
+        fields.pop("battery_samples")
+        if model.battery_sense is None:
+            fields.pop("battery_sense")
         if model.dock_id is None and model.dock_started_ms is None:
             del fields["dock_id"], fields["dock_started_ms"]
         if model.dock_boundary_unknown is None:
@@ -122,6 +128,7 @@ def save_status(store, model):
         payload = json.dumps(fields, separators=(",", ":"), ensure_ascii=False)
         if previous and model.sent_at_ms <= previous["sent_ms"]:
             if model.sent_at_ms == previous["sent_ms"] and payload == previous["payload"]:
+                save_samples(connection, model.device_id, model.battery_samples)
                 return {"stored": True}
             raise Rejected(409, "STALE_STATUS", "A newer status is already stored")
         if latest(connection, model.device_id, model.applied_revision) is None and model.last_error != "SETTINGS_REVISION_REGRESSED":
@@ -150,6 +157,7 @@ def save_status(store, model):
                                        (model.device_id, model.dock_id, model.dock_started_ms))
         if model.boot_ms is not None:
             observe_status(connection, model.device_id, model.boot_id, model.sent_at_ms, model.boot_ms)
+        save_samples(connection, model.device_id, model.battery_samples)
         connection.execute(
             """INSERT INTO device_status VALUES (?,?,?,?) ON CONFLICT(device_id)
                DO UPDATE SET sent_ms=excluded.sent_ms,seen_at=excluded.seen_at,payload=excluded.payload""",

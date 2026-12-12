@@ -267,11 +267,12 @@ bool validSecurityConfig() {
   return Config::serverHost[0] && Config::serverCertificate[0] && decodeKey(Config::certificateSha256, decoded);
 }
 
-static bool captureProtocolReady = false;
+static bool captureProtocolReady = false, batteryStatusReady = false;
+bool serverSupportsBatteryStatus() { return batteryStatusReady; }
 bool serverSupportsCaptureProtocol() { return captureProtocolReady; }
 
 bool syncPinnedClock() {
-  captureProtocolReady = false;
+  captureProtocolReady = batteryStatusReady = false;
   if (!dockPresent() || !Config::useTls) return false;
   IPAddress address;
   if (WiFi.status() == WL_CONNECTED) {
@@ -329,6 +330,7 @@ bool syncPinnedClock() {
     adpcm |= codec && !strcmp(codec, "ima_adpcm");
   }
   captureProtocolReady = CapturePolicy::acceptsProtocol(offeredProtocol, pcm, adpcm);
+  batteryStatusReady = captureProtocolReady && (response["battery_status"] | 0U) == 1;
   const int64_t epoch = response["unix_time"] | int64_t{0};
   if (epoch < 1767225600 || epoch >= 4102444800) {
     Serial.println("Clock sync: missing or out-of-range unix_time.");

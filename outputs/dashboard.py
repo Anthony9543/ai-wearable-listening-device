@@ -26,6 +26,7 @@ from capture_time import recorded_order
 from device_control import SettingsPatch, TX_VALUES, latest
 from protocol import FULL_BYTES, Identifier, Offset, RATE, Rejected, SAMPLE_BYTES
 from storage import Store, confirmed_speaker_rows, file_lock, speaker_feedback_hash, speaker_passages, stable_id
+from battery import day_samples
 from dashboard_review import alerts, retention
 from speaker_passages import passage_matches, restore_passages
 from dashboard_day import CONVERSATION_GAP_SECONDS, approvals_for_day, describe_event, first_phrase, group_conversations, pending_proposals
@@ -801,6 +802,7 @@ def create_app(data_dir, port=8766, intake_url="http://127.0.0.1:8765/healthz", 
         result = day_index.day(device, day)
         with store.connect() as connection:
             pending, retrying = pending_proposals(store.root, connection, device)
+            result["battery_monitor"] = day_samples(connection, device, result["start"], result["end"])
         approvals = approvals_for_day(pending, result["blocks"])
         trusted = [block for block in result["blocks"] if not block["uncertain"]]
         ids = {block["recording"] for block in trusted}

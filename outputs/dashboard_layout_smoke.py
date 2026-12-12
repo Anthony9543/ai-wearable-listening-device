@@ -148,6 +148,13 @@ def backlog_screenshots(browser, root, port, dest, baseline):
             (time.time()-500, device, "DEVICE_MISMATCH", "intake-upload"),
             (time.time()-400, device, "UPLOAD_TRANSPORT", "device"),
         ))
+    midnight = datetime.now().replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
+    with Store(root).connect() as db:
+        db.execute("""UPDATE device_status SET payload=json_set(payload,'$.battery_pct',80,
+                   '$.battery_sense','connected') WHERE device_id=?""", (device,))
+        db.executemany("INSERT OR REPLACE INTO battery_samples VALUES (?,?,?,?,?,?,?,?)",
+            [(device,"synthetic-battery",i*60000,int((midnight+9*3600+i*60)*1000),
+              3990-i*2,"sd_write" if i%2 else "recording",None,False) for i in range(61)])
     cases = (
         ("duo-closed", 520, 890, (30, 140, 28, 6), "", "right"),
         ("portrait-360", 360, 800, (0, 0, 0, 0), "", "bottom"),
@@ -167,6 +174,12 @@ def backlog_screenshots(browser, root, port, dest, baseline):
         page.goto(f"http://127.0.0.1:{port}/{query}#home")
         page.locator('#content[aria-busy="false"]').wait_for(state="attached")
         if not baseline:
+            chart = page.get_by_role("img", name="Battery voltage by local time")
+            chart.wait_for()
+            page.locator("#device-pill [aria-label='Estimated battery']").get_by_text("80%", exact=True).wait_for()
+            assert chart.bounding_box()["width"]<=page.locator("#content").bounding_box()["width"]
+            assert page.locator(".battery-bands span").count()==61
+            assert page.get_by_text("percentage points/h", exact=False).is_visible()
             assert page.locator("html").get_attribute("data-phone-nav") == expected, name
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), name
             header = page.locator(".app-bar").bounding_box()

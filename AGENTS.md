@@ -15,6 +15,7 @@ These suites use Windows-only `msvcrt` through storage or the worker, including 
 ```powershell
 python -B outputs/after_dock_smoke.py
 python -B outputs/capture_time_smoke.py
+python -B outputs/battery_monitor_smoke.py
 python -B outputs/hermes_handoff_smoke.py
 python -B outputs/production_capture_smoke.py
 python -B outputs/review_inbox_smoke.py

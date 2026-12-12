@@ -100,6 +100,10 @@ int main() {
   assert(!retryReusedSocket(false,false,false,true));
   assert(!retryReusedSocket(true,false,true,true));
 
+  assert(telemetryBatteryMv(16 * 1900, 1890, 1910, 16) == 3800);
+  assert(telemetryBatteryMv(16 * 1900, 1820, 1980, 16) == 0);
+  assert(telemetryBatteryMv(16 * 1499, 1499, 1499, 16) == 0);
+  assert(telemetryBatteryMv(16 * 2176, 2176, 2176, 16) == 0);
   BatteryGuard battery;
   battery.sample(3350);
   battery.sample(3350);

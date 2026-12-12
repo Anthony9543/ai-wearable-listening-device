@@ -16,6 +16,8 @@ The separate below-normal-priority worker runs bundled offline Silero VAD on eac
 
 ## Phase 1b dashboard
 
+Firmware 1.5.0 adds minute battery samples via authenticated dock status. Deploy the PC first so pinned /v1/time advertises battery_status: 1. Intake stores samples idempotently in the additive battery_samples table. The Home chart uses the selected local day and records activity alongside voltage. Battery percent is a voltage estimate. Drain and remaining hours are shown only for at least 30 minutes of consecutive, undocked, same-boot readings with a measurable decline. Dock voltage, temperature, and load can shift these estimates. Untimed samples remain stored until a trusted clock mapping for their boot is available.
+
 The top-right Refresh button updates the dashboard and sync status in place. Automatic navigation uses the right-side bubbles on a portrait screen with a wide, asymmetric right inset. Notched landscape phones use the bottom bar. If Safari reports no right inset on the closed Duo, append `?nav=right` before the page fragment (for example `/?nav=right#home`) for a reserved right-side rail. `?nav=bottom` forces the bottom bar. Both overrides work at every width.
 
 ### Phase 1c review

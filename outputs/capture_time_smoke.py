@@ -117,8 +117,16 @@ def check(root):
         assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
         assert db.execute("SELECT count(*) FROM segments").fetchone()[0]==14
         assert db.execute("SELECT count(*) FROM segments WHERE recorded_start_wall IS NOT NULL").fetchone()[0]>=1
-    print("PASS capture backdating, undated boot placement, skew/collision guards, late chunk reprocessing and migration")
 
+    synced_time = datetime.fromtimestamp((now-99000)/1000, timezone.utc)
+    clock_boot, clock_record = add(25, 1, synced=synced_time.isoformat())
+    with TestClient(create_app(root,{DEVICE:TEST_KEY}),base_url="https://testserver") as client:
+        assert report(client, now+5000, boot_id=clock_boot, boot_ms=165000).status_code==200
+    with store.connect() as db:
+        assert tuple(db.execute("SELECT recorded_start_wall,time_source FROM segments WHERE recording_id=?",
+                                (clock_record,)).fetchone()) == (synced_time.timestamp(),"synced")
+
+    print("PASS capture backdating, undated boot placement, skew/collision guards, late chunk reprocessing, migration and synced timestamp stability")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="wearable-clock-") as directory:
